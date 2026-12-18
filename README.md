@@ -1,0 +1,139 @@
+# ScanICP Core
+
+Registration and comparison of 3D scans: robust point-to-plane ICP, automatic coarse alignment (no initial guess), point-pair alignment and per-point deviation. Plain C++17 with a C API, no dependencies beyond the standard library.
+
+ScanICP Core is the alignment core of ScanView, a 3D scan viewing and inspection application, released on its own under the [Mozilla Public License 2.0](LICENSE) so that others can use it and improve it. Inside ScanView it is called ScanAlign, which is why the header is `scanalign.h` and every function starts with `sa_`.
+
+## What it does
+
+| Function | Purpose |
+|---|---|
+| `sa_icp`, `sa_icp_indexed` | Fine alignment. Robust point-to-plane ICP (default) or classic trimmed ICP. Mesh or point-cloud reference; the indexed variant aligns against several pre-indexed references at once. |
+| `sa_coarse_align` | Automatic coarse alignment without an initial pose: voxel downsampling, FPFH features, RANSAC, candidate refinement and scoring. |
+| `sa_align_point_pairs` | Alignment from three or more picked point pairs (Horn's closed form), optionally with uniform scale. |
+| `sa_distances` | Per-point distance from one surface to another (signed for meshes), for deviation maps. |
+| `sa_mate` | Fit an open boundary edge of one part onto another part's surface (parts that only meet along a seam). |
+| `sa_thickness` | Wall thickness by casting a ray inward from each vertex. |
+| `sa_stability` | How well the overlapping surface constrains each of the six degrees of freedom at the current pose. |
+
+All functions can run on background threads, report progress and can be cancelled.
+
+## The robust point-to-plane ICP
+
+Each iteration:
+
+1. **Closest points with normals.** Every sample point looks up the closest point on the reference surface (triangle BVH for meshes, k-d tree for point clouds) and that triangle's normal.
+2. **Reject pairs that should not match.**
+   - If the offset to the closest point is not along the face normal, the closest point lies on the reference's boundary: the sample is outside the reference and is dropped.
+   - Pairs whose normals differ by more than 60° are dropped, so the two sides of a thin panel, or a skin and the structure behind it, never pair up.
+   - Only pairs within a distance gate are used; the gate tightens each iteration towards about 7σ.
+3. **Robust weights with an automatic noise estimate.** σ is the lower quartile of the absolute normal residuals divided by 0.3186 (the 90th percentile divided by 1.645 for noise-free CAD data). Pairs are weighted with Tukey's biweight; residuals beyond 4.685σ get zero weight. Deformation, missing regions and clutter drop out by themselves — there is no overlap ratio to guess.
+4. **Point-to-plane step.** Points move towards the reference's tangent planes instead of the closest points, so flat regions can slide; the small-angle linearisation gives a 6×6 system, solved by Cholesky and turned into an exact rotation with Rodrigues' formula. Directions the surface cannot constrain get light damping so they stay put.
+5. **Convergence.** Stops when the farthest point moves less than 0.002σ in two consecutive iterations once the gate has settled, or when the pose has moved less than 0.02σ compared with eight iterations earlier (jitter between neighbouring triangles).
+6. **Several starting gates.** The whole run is repeated from four initial gates (8%, 2.5%, 0.8% and 0.25% of the object radius); the result with the most samples within 3σ of the reference wins. Large gates get pulled by non-overlapping parts, small gates can miss the true overlap — trying all of them removes the guesswork.
+
+### Measured results
+
+Two independent scans of the same car (a 2 M-vertex partial scan against a 16 M-triangle full scan), auto-aligned and then refined with each method; distances measured over all 2 M vertices:
+
+| | Classic ICP | Robust point-to-plane ICP |
+|---|---|---|
+| Median deviation | 0.218 mm | 0.194 mm |
+| Vertices within 0.1 mm | 25.3% | 28.4% |
+| Vertices within 0.2 mm | 45.7% | 50.1% |
+| Spread of final poses from starts 0.5° / 2 mm apart | 0.47 mm | 0.002 mm |
+| Spread of final poses from starts 3° / 10 mm apart | 0.48 mm | 0.004 mm |
+| Iterations | 90–230 | 8–37 |
+| Time | 0.6–2.9 s | 0.1–0.6 s |
+
+The spread rows show whether the method actually converges: classic ICP stops in a different place every time.
+
+On synthetic cases with known ground truth, cut from the [Artec 3D Transmission scan](https://www.artec3d.com/3d-models/transmission-point) (9.1 M triangles, "Transmission by Artec 3D", CC BY; Gaussian noise σ = 0.03 mm added):
+
+| Case | Error after alignment |
+|---|---|
+| ICP, two pieces overlapping 70% | 0.0001°, 0.002 mm |
+| ICP, two pieces overlapping 15% | 0.0028°, 0.014 mm |
+| ICP, starting 10° / 20 mm away | 0.0006°, 0.003 mm |
+| Coarse alignment from a random orientation, then ICP | 0.0011°, 0.008 mm |
+| Coarse + ICP, each of 12 pieces against the full model | at most 0.0013°, 0.007 mm |
+
+## Building
+
+```bash
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j
+```
+
+This builds the static library `scanicp_core` (CMake target `ScanICP::core`), the test tool `scanicp_test` and the example `scanicp_align`. To use it from another CMake project:
+
+```cmake
+add_subdirectory(ScanICP-Core)
+target_link_libraries(your_target PRIVATE ScanICP::core)
+# #include "scanalign.h"
+```
+
+It is used on macOS (arm64) and Windows (arm64 and x64). It only needs a C++17 compiler and threads.
+
+## Example
+
+[`examples/align.cpp`](examples/align.cpp) aligns one binary STL onto another with no initial guess: coarse alignment, then robust ICP from the coarse pose.
+
+```bash
+build/scanicp_align moving.stl reference.stl
+```
+
+The core of it:
+
+```c
+SACoarseResult coarse;
+sa_coarse_align(moving_points, moving_normals, moving_count,
+                ref_points, ref_normals, ref_count,
+                0 /* all cores */, 0 /* fixed seed */, NULL, NULL, &coarse);
+
+SAICPParams params = sa_icp_default_params();   /* robust point-to-plane */
+SAResult fine;
+sa_icp(moving_xyz, moving_vertex_count, 12, coarse.matrix,  /* start from the coarse pose */
+       moving_indices, moving_index_count,
+       ref_xyz, ref_vertex_count, 12, identity,
+       ref_indices, ref_index_count,
+       &params, NULL, NULL, NULL, &fine);
+/* moving -> reference = fine.matrix × coarse.matrix (column-major 4×4) */
+```
+
+Notes:
+
+- Matrices are 4×4, column-major. Each input carries a matrix from its own storage coordinates into a shared "common" frame; keep the common frame near the data (the reference index is single precision).
+- Coarse alignment relies on vertex normals. Meshes stored without shared vertices (STL) should be welded first, as the example does; otherwise the normals are per-face and coarse alignment becomes much less reliable.
+- `SACoarseResult.fit` tells whether a pose can be trusted: correct poses typically score 0.6–0.9, wrong ones below 0.3.
+
+## Tests
+
+```bash
+build/scanicp_test mesh.stl
+```
+
+Moves a mesh by a known rotation and translation, aligns it back with ICP and checks that the residual is close to zero.
+
+## References
+
+1. P. J. Besl, N. D. McKay. A method for registration of 3-D shapes. *IEEE TPAMI* 14(2), 1992.
+2. Y. Chen, G. Medioni. Object modelling by registration of multiple range images. *Image and Vision Computing* 10(3), 1992.
+3. B. K. P. Horn. Closed-form solution of absolute orientation using unit quaternions. *JOSA A* 4(4), 1987.
+4. D. Chetverikov, D. Svirko, D. Stepanov, P. Krsek. The trimmed iterative closest point algorithm. *ICPR* 2002.
+5. K.-L. Low. Linear least-squares optimization for point-to-plane ICP surface registration. Tech. report TR04-004, UNC Chapel Hill, 2004.
+6. A. E. Beaton, J. W. Tukey. The fitting of power series, meaning polynomials, illustrated on band-spectroscopic data. *Technometrics* 16(2), 1974.
+7. P. W. Holland, R. E. Welsch. Robust regression using iteratively reweighted least-squares. *Communications in Statistics – Theory and Methods* 6(9), 1977.
+8. R. B. Rusu, N. Blodow, M. Beetz. Fast point feature histograms (FPFH) for 3D registration. *ICRA* 2009.
+9. C. Ericson. *Real-Time Collision Detection*. Morgan Kaufmann, 2004, §5.1.5.
+10. R. Osada, T. Funkhouser, B. Chazelle, D. Dobkin. Shape distributions. *ACM TOG* 21(4), 2002.
+11. M. A. Fischler, R. C. Bolles. Random sample consensus. *Communications of the ACM* 24(6), 1981.
+
+Every method is implemented independently from the publications above; no third-party code is included.
+
+## License and contributing
+
+ScanICP Core is licensed under the [Mozilla Public License 2.0](LICENSE). You can use it in open or closed, free or commercial software. If you distribute a modified version of one of its files, that file must stay under the MPL and its source must be made available — so improvements to the library itself come back to everyone.
+
+Issues and pull requests are welcome. By contributing you agree that your contribution is licensed under the MPL 2.0.
+
