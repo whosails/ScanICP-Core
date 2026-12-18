@@ -283,6 +283,82 @@ SAStatus sa_coarse_align(const double *data_points, const double *data_normals, 
                          int32_t max_thread_count, uint32_t seed, SAProgress progress, void *context,
                          SACoarseResult *result);
 
+// ---------------------------------------------------------------------------------------------
+// Global alignment: register many overlapping scans together.
+// ---------------------------------------------------------------------------------------------
+
+/// One object taking part in a global alignment. Vertices and indices follow the same conventions as sa_icp
+/// (Float32 x/y/z at the start of each record, `stride` bytes apart; indices may be NULL for a point cloud).
+typedef struct {
+    const void *vertices;
+    size_t vertex_count;
+    size_t stride;
+    const uint32_t *indices;
+    size_t index_count;
+    /// Current pose: storage coordinates -> common frame (4x4, column-major). Rotation, translation and uniform scale
+    /// only. As with sa_icp, keep the common frame near the data.
+    double to_common[16];
+    /// Non-zero: this object does not move. At least one object should be fixed; if none is, the one with the most
+    /// triangles (points for clouds) is held in place.
+    int32_t fixed;
+} SAGlobalObject;
+
+typedef struct {
+    /// Maximum number of rounds (pairwise ICP + joint solve). Stops earlier once the poses stop changing. 0: default (3).
+    uint32_t max_rounds;
+    /// > 0 when every object is already aligned to roughly noise level (for example right after placing each scan with
+    /// sa_coarse_align + sa_icp): the typical pairwise ICP RMS. The first round then starts each pairwise ICP from a
+    /// gate of 10x this value in a single pass, which is much faster. 0: unknown, start from scratch.
+    double prealigned_rms;
+    /// Sample limit for each pairwise ICP. 0: default (20,000; more samples only make it slower).
+    uint32_t sampling_limit;
+    /// Number of pairs aligned in parallel (each pairwise ICP uses one thread). 0: all cores.
+    int32_t max_thread_count;
+} SAGlobalParams;
+
+SAGlobalParams sa_global_default_params(void);
+
+/// Per-object outcome of sa_global_align.
+typedef enum {
+    SA_GLOBAL_FIXED = 0,
+    /// Aligned and connected (through overlapping objects) to a fixed object.
+    SA_GLOBAL_ALIGNED = 1,
+    /// Overlaps other objects but none of them connects to a fixed object: aligned within its group, and the group as
+    /// a whole stays where it was (the member with the most triangles is held in place).
+    SA_GLOBAL_FLOATING = 2,
+    /// No usable overlap with any other object: left unchanged.
+    SA_GLOBAL_UNCONNECTED = 3,
+} SAGlobalState;
+
+typedef struct {
+    uint32_t rounds;
+    /// Pairs used as constraints in the last round, and pairs tried but not used (too few matched points, RMS or
+    /// motion far above the others, or rejected by the joint solve's residual check).
+    uint32_t pairs_used;
+    uint32_t pairs_dropped;
+    /// Median pairwise ICP RMS in the last round (roughly the scan noise).
+    double median_rms;
+    int32_t status;
+} SAGlobalResult;
+
+/// Global alignment of `count` overlapping objects.
+///
+/// Each round: find pairs whose surfaces really overlap (bounding boxes, then a coarse voxel grid with rough normal
+/// directions), run robust point-to-plane ICP on every such pair in parallel, and solve all poses together as a pose
+/// graph (least squares over the pairwise relative poses, so the error is shared instead of accumulating along a
+/// chain). Pairs whose result moved much more than the others, or whose residual after the joint solve stays far above
+/// the median, are treated as wrong matches and dropped before solving again. Repeats until the poses stop changing.
+///
+/// Every object should already be roughly in place (within a few times the gate the ICP can capture; place each scan
+/// with sa_coarse_align first if needed).
+///
+/// out_to_common: 16 x count doubles, the new pose of every object (column-major), same convention as to_common.
+/// out_states and out_rms may be NULL: per-object SAGlobalState, and the mean pairwise RMS of the pairs used by that
+/// object (0 if none). The progress callback may be called from any thread.
+SAStatus sa_global_align(const SAGlobalObject *objects, size_t count, const SAGlobalParams *params,
+                         SAProgress progress, void *context, double *out_to_common, int32_t *out_states,
+                         double *out_rms, SAGlobalResult *result);
+
 #ifdef __cplusplus
 }
 #endif

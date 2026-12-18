@@ -1,6 +1,6 @@
 # ScanICP Core
 
-Registration and comparison of 3D scans: robust point-to-plane ICP, automatic coarse alignment (no initial guess), point-pair alignment and per-point deviation. Plain C++17 with a C API, no dependencies beyond the standard library.
+Registration and comparison of 3D scans: robust point-to-plane ICP, global alignment of many overlapping scans, automatic coarse alignment (no initial guess), point-pair alignment and per-point deviation. Plain C++17 with a C API, no dependencies beyond the standard library.
 
 ScanICP Core is the alignment core of ScanView, a 3D scan viewing and inspection application, released on its own under the [Mozilla Public License 2.0](LICENSE) so that others can use it and improve it. Inside ScanView it is called ScanAlign, which is why the header is `scanalign.h` and every function starts with `sa_`.
 
@@ -9,6 +9,7 @@ ScanICP Core is the alignment core of ScanView, a 3D scan viewing and inspection
 | Function | Purpose |
 |---|---|
 | `sa_icp`, `sa_icp_indexed` | Fine alignment. Robust point-to-plane ICP (default) or classic trimmed ICP. Mesh or point-cloud reference; the indexed variant aligns against several pre-indexed references at once. |
+| `sa_global_align` | Global alignment of many overlapping scans at once: finds the pairs that really overlap, aligns every pair with robust ICP in parallel, and solves all poses together as a pose graph. |
 | `sa_coarse_align` | Automatic coarse alignment without an initial pose: voxel downsampling, FPFH features, RANSAC, candidate refinement and scoring. |
 | `sa_align_point_pairs` | Alignment from three or more picked point pairs (Horn's closed form), optionally with uniform scale. |
 | `sa_distances` | Per-point distance from one surface to another (signed for meshes), for deviation maps. |
@@ -58,6 +59,34 @@ On synthetic cases with known ground truth, cut from the [Artec 3D Transmission 
 | Coarse alignment from a random orientation, then ICP | 0.0011°, 0.008 mm |
 | Coarse + ICP, each of 12 pieces against the full model | at most 0.0013°, 0.007 mm |
 
+## Global alignment
+
+Aligning scans one after another lets errors pile up: each scan is placed on a neighbour that is itself slightly off, and the chain drifts. `sa_global_align` treats all scans together. Each round:
+
+1. **Which pairs really overlap.** Bounding boxes give candidates; a coarse voxel grid that also records which way the surface faces then estimates how much of the surfaces actually overlap. Boxes that intersect while the surfaces do not touch are dropped before any ICP runs, and each scan keeps its 10 best neighbours.
+2. **Pairwise ICP, in parallel.** Robust point-to-plane ICP on every pair, one thread per pair, large overlaps first. A watchdog stops pairs that take far longer than the rest (surfaces that barely touch keep widening their search and never settle).
+3. **Pose graph.** Every usable pair says where one scan should sit relative to the other; a few virtual points in each overlap must coincide, and all free poses are solved together by Gauss-Newton least squares. The error is shared across all overlaps instead of accumulating along a chain.
+4. **Reject wrong matches.** A pair that moved its scan far more than the others, or whose residual after the joint solve stays far above the median, is a wrong match. They are removed worst first and the graph is solved again, so a single bad pair cannot drag good constraints out with it.
+
+Rounds repeat until the poses change by less than a quarter of the typical pairwise RMS. Scans with no usable overlap stay where they are, and groups that overlap each other but not a fixed scan are aligned among themselves.
+
+Every scan should already be roughly in place (a few degrees and millimetres to centimetres; use `sa_coarse_align` first for scans with no initial pose). If they are already aligned to about noise level, pass the typical RMS as `prealigned_rms` to skip the wide initial search.
+
+### Measured results
+
+Synthetic cases with known ground truth: each model is cut into overlapping pieces as a scanner would see them, Gaussian noise (σ = 0.03 mm) is added, and every piece is moved by up to 2° and 3 mm about its own centre. One piece stays fixed; the error is each piece's remaining rotation and the largest displacement of its bounding-box corners.
+
+| Model | Pieces | Triangles | Worst error | Time |
+|---|---|---|---|---|
+| Transmission | 12 | 6.1 M | 0.0034°, 0.022 mm | 4.7 s |
+| Transmission | 36 | 8.3 M | 0.0047°, 0.029 mm | 9.1 s |
+| Transmission | 70 | 8.9 M | 0.048°, 0.060 mm | 20.5 s |
+| Lucy | 12 | 29.2 M | 0.0006°, 0.010 mm | 11.9 s |
+| Lucy | 36 | 51.0 M | 0.0012°, 0.022 mm | 17.2 s |
+| Lucy | 72 | 70.9 M | 0.0017°, 0.021 mm | 29.6 s |
+
+Every piece of every case ends within 0.05° and 0.1 mm of its true pose. Times are on an Apple M4 Max (16 cores) that was also running other work. The worst Transmission-70 piece is a sliver of 3,849 triangles. Models: "Transmission by Artec 3D" ([CC BY](https://www.artec3d.com/3d-models/transmission-point)); Lucy from the [Stanford 3D Scanning Repository](https://graphics.stanford.edu/data/3Dscanrep/), Stanford Computer Graphics Laboratory.
+
 ## Building
 
 ```bash
@@ -65,7 +94,7 @@ cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j
 ```
 
-This builds the static library `scanicp_core` (CMake target `ScanICP::core`), the test tool `scanicp_test` and the example `scanicp_align`. To use it from another CMake project:
+This builds the static library `scanicp_core` (CMake target `ScanICP::core`), the test tools `scanicp_test` and `scanicp_global_check`, and the example `scanicp_align`. To use it from another CMake project:
 
 ```cmake
 add_subdirectory(ScanICP-Core)
@@ -114,6 +143,12 @@ build/scanicp_test mesh.stl
 ```
 
 Moves a mesh by a known rotation and translation, aligns it back with ICP and checks that the residual is close to zero.
+
+```bash
+build/scanicp_global_check path/to/case
+```
+
+Runs `sa_global_align` on a folder of pieces with known ground truth and reports each piece's remaining error. A case folder holds binary little-endian PLY files and a `truth.json` that gives, for every file, the transform back to the original model and names the reference piece (kept fixed); see [`test/global_check.cpp`](test/global_check.cpp) for the format. Set `SCANICP_GLOBAL_TRACE=1` to print every pair and every rejected constraint.
 
 ## References
 
