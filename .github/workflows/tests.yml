@@ -1,0 +1,39 @@
+# Copyright (c) 2026 whosails
+#
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+# Builds everything on every platform the library is meant for and runs the tests, for each push and pull request.
+# The "Test" step lists the measured errors, so accuracy can be compared between platforms and between changes.
+name: Tests
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {name: "Windows x64, Visual Studio", os: windows-latest}
+          - {name: "Windows arm64, Visual Studio", os: windows-11-arm}
+          - {name: "Linux, GCC", os: ubuntu-latest, compiler: g++}
+          - {name: "Linux, Clang", os: ubuntu-latest, compiler: clang++}
+          - {name: "macOS, Apple Clang", os: macos-latest}
+    env:
+      CXX: ${{ matrix.compiler }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Configure
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+      - name: Build
+        run: cmake --build build --config Release --parallel
+      - name: Test
+        run: ctest --test-dir build -C Release --verbose

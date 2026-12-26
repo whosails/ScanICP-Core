@@ -1,5 +1,7 @@
 # ScanICP Core
 
+[![Tests](https://github.com/whosails/ScanICP-Core/actions/workflows/tests.yml/badge.svg?branch=main)](https://github.com/whosails/ScanICP-Core/actions/workflows/tests.yml)
+
 Registration and comparison of 3D scans, as meshes or point clouds: robust point-to-plane ICP, global alignment of many overlapping scans, automatic coarse alignment (no initial guess), point-pair alignment and per-point deviation. Plain C++17 with a C API, no dependencies beyond the standard library.
 
 ScanICP Core is the alignment core of ScanView, a 3D scan viewing and inspection application, released on its own under the [Mozilla Public License 2.0](LICENSE) so that others can use it and improve it. Inside ScanView it is called ScanAlign, which is why the header is `scanalign.h` and every function starts with `sa_`.
@@ -137,7 +139,7 @@ target_link_libraries(your_target PRIVATE ScanICP::core)
 # #include "scanalign.h"
 ```
 
-It only needs a C++17 compiler and threads. It is used on macOS (arm64) and, compiled with Clang, on Windows (arm64 and x64); it also builds with GCC. The code sticks to standard C++, so Visual Studio should be fine as well, but that has not been tried yet: please open an issue if it is not.
+It only needs a C++17 compiler and threads. Every change is built and tested on Windows (x64 and arm64, Visual Studio), Linux (GCC and Clang) and macOS (arm64, Apple Clang).
 
 ## Example
 
@@ -177,7 +179,7 @@ Notes:
 ctest --test-dir build -C Release --output-on-failure
 ```
 
-Needs no files and takes less than a minute: the test program generates a body with known shape, scans it from several sides as meshes and as point clouds (sparse, noisy, in lines, with invalid points), aligns the scans and compares the result with the truth. It covers every function of the library. Run it before and after a change: `build/scanicp_self_test` prints the errors themselves, so you can see whether accuracy got better or worse; add a group name such as `pairs` or `global` to run only that part.
+Needs no files and takes less than a minute: the test program generates a body with known shape, scans it from several sides as meshes and as point clouds (sparse, noisy, in lines, with invalid points), aligns the scans and compares the result with the truth. It covers every function of the library. Run it before and after a change: `build/scanicp_self_test` prints the errors themselves, so you can see whether accuracy got better or worse; add a group name such as `pairs` or `global` to run only that part. GitHub runs the same tests for every push and pull request, and the log of the "Test" step lists the errors measured on each platform.
 
 Two more tools work on your own files:
 
