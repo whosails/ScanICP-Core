@@ -29,6 +29,7 @@
 #include <fstream>
 #include <sstream>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -196,7 +197,7 @@ int main(int argc, char **argv) {
         if (k == refIndex) continue;
         ++checked;
         const M4 e = multiply(multiply(gInverse, pose(k)), inverseRigid(pieces[k].truth));
-        const double degrees = std::acos(std::max(-1.0, std::min(1.0, (e[0] + e[5] + e[10] - 1) / 2))) * 180 / M_PI;
+        const double degrees = std::acos(std::max(-1.0, std::min(1.0, (e[0] + e[5] + e[10] - 1) / 2))) * 180 / 3.14159265358979323846;
         double mm = 0;
         for (int i = 0; i < 8; ++i) {
             const double corner[3] = {i & 1 ? pieces[k].hi[0] : pieces[k].lo[0], i & 2 ? pieces[k].hi[1] : pieces[k].lo[1],

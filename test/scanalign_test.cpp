@@ -70,7 +70,7 @@ int main(int argc, char **argv) {
     for (int k = 0; k < 3; ++k) { toCommon[12 + k] = -(lo[k] + hi[k]) / 2; size = std::fmax(size, hi[k] - lo[k]); }
 
     // Known perturbation: rotate 4 degrees about the (1,2,3) axis, translate by 1.5% of the object size.
-    const double angle = 4.0 * M_PI / 180, n = std::sqrt(14.0);
+    const double angle = 4.0 * 3.14159265358979323846 / 180, n = std::sqrt(14.0);
     const double ax = 1 / n, ay = 2 / n, az = 3 / n, c = std::cos(angle), s = std::sin(angle), t = 1 - c;
     const double shift = size * 0.015;
     double known[16] = {t * ax * ax + c,      t * ax * ay + s * az, t * ax * az - s * ay, 0,

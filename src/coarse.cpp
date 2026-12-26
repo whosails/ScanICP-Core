@@ -11,6 +11,7 @@
 #include "scanalign.h"
 
 #include "kdtree.h"
+#include "points.h"
 
 #include <algorithm>
 #include <array>
@@ -18,9 +19,11 @@
 #include <cmath>
 #include <cstring>
 #include <memory>
+#include <new>
 #include <random>
 #include <thread>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -180,6 +183,32 @@ Bounds boundsOf(const double *p, size_t n) {
     return b;
 }
 
+/// The input without invalid points (see isFinite); normals that are not finite become zero, which means missing.
+/// Copies only if there is something to leave out.
+struct ValidPoints {
+    std::vector<double> points, normals;
+    bool changed = false;
+
+    ValidPoints(const double *p, const double *nrm, size_t n) {
+        for (size_t i = 0; i < n && !changed; ++i)
+            changed = !scanalign::isFinite(p + 3 * i) || (nrm && !scanalign::isFinite(nrm + 3 * i));
+        if (!changed) return;
+        for (size_t i = 0; i < n; ++i) {
+            if (!scanalign::isFinite(p + 3 * i)) continue;
+            points.insert(points.end(), p + 3 * i, p + 3 * i + 3);
+            if (!nrm) continue;
+            const bool good = scanalign::isFinite(nrm + 3 * i);
+            for (int d = 0; d < 3; ++d) normals.push_back(good ? nrm[3 * i + d] : 0.0);
+        }
+    }
+    void apply(const double *&p, const double *&nrm, size_t &n) const {
+        if (!changed) return;
+        p = points.data();
+        if (nrm) nrm = normals.data();
+        n = points.size() / 3;
+    }
+};
+
 /// Voxel downsampling: each voxel keeps its centroid and mean normal.
 Cloud downsample(const double *p, const double *nrm, size_t n, const Bounds &b, double voxel) {
     struct Cell {
@@ -301,7 +330,7 @@ std::vector<Feature> computeFPFH(const Cloud &cloud, const Tree &tree, double ra
                 };
                 h[bin(alpha, -1, 1)] += 1;
                 h[kBins + bin(phi, -1, 1)] += 1;
-                h[2 * kBins + bin(theta, -M_PI, M_PI)] += 1;
+                h[2 * kBins + bin(theta, -scanalign::kPi, scanalign::kPi)] += 1;
             }
             counts[i] = used;
             if (used)
@@ -491,7 +520,7 @@ extern "C" SAStatus sa_coarse_align(const double *data_points, const double *dat
     if (!result) return SA_INVALID_INPUT;
     std::memset(result, 0, sizeof(*result));
     for (int i = 0; i < 4; ++i) result->matrix[i * 5] = 1;
-    if (!data_points || !ref_points || data_count < 30 || ref_count < 30) {
+    if (!data_points || !ref_points) {
         result->status = SA_INVALID_INPUT;
         return SA_INVALID_INPUT;
     }
@@ -506,6 +535,10 @@ extern "C" SAStatus sa_coarse_align(const double *data_points, const double *dat
         return s;
     };
     try {
+        const ValidPoints validData(data_points, data_normals, data_count), validRef(ref_points, ref_normals, ref_count);
+        validData.apply(data_points, data_normals, data_count);
+        validRef.apply(ref_points, ref_normals, ref_count);
+        if (data_count < 30 || ref_count < 30) return finish(SA_INVALID_INPUT);
         if (report(1)) return finish(SA_CANCELLED);
         // 1. Downsample both clouds with the same voxel size.
         Bounds bd = boundsOf(data_points, data_count), br = boundsOf(ref_points, ref_count);

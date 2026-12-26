@@ -7,6 +7,10 @@
 // ScanAlign (published as ScanICP Core): registration (ICP, point pairs, automatic coarse alignment) and per-point
 // deviation. An independent implementation that depends only on the C++ standard library.
 // The interface uses plain C types only. Every function may be called from a background thread.
+//
+// Invalid points: many scanners write NaN or infinite coordinates where they measured nothing. Every function leaves out
+// such points and the triangles that use them. (Some write 0, 0, 0 instead. Those are valid coordinates: remove them
+// beforehand if they are far from the object.)
 #ifndef SCANALIGN_H
 #define SCANALIGN_H
 
@@ -36,7 +40,8 @@ typedef struct {
     /// 0: classic ICP (point to nearest point, hard trimming by overlap ratio).
     /// 1: robust point-to-plane ICP (default): pairs with large residuals are down-weighted automatically, points that
     ///    fall outside the boundary of the reference surface are excluded, and iteration continues until the step is
-    ///    negligible. When scaling is allowed, 0 is used instead.
+    ///    negligible. Works for meshes and for point clouds, whose surface is estimated from neighboring points. When
+    ///    scaling is allowed, 0 is used instead.
     int32_t method;
     /// Robust ICP only: if > 0, run a single pass starting from this pair-distance gate (a length in the common frame)
     /// instead of one pass from each of several relative gates.
@@ -87,11 +92,15 @@ SAICPParams sa_icp_default_params(void);
 /// Each vertex starts with Float32 x/y/z; vertices are spaced stride bytes apart. Each vertex set comes with a 4x4
 /// double-precision matrix (column-major) that maps it from its own storage coordinates into a shared common frame
 /// (keep the values small: the reference index is single-precision).
-/// indices are triangle indices (3 per face) and may be NULL:
-///   - if reference has indices, point-to-mesh distances are used, otherwise point-to-point; the reference is indexed
-///     only once, and each iteration only runs nearest-point queries;
+/// indices are triangle indices (3 per face) and may be NULL, which means a point cloud:
+///   - if reference has indices, distances are measured to the surface of the mesh. For a cloud, the robust method
+///     measures them to the surface the points were taken from: a plane fitted to the neighbors of the nearest point,
+///     which also averages out noise. Classic ICP uses the nearest point itself. The reference is indexed only once,
+///     and each iteration only runs nearest-point queries;
 ///   - if data has indices, 50,000 points are first sampled uniformly by area over the mesh surface; otherwise the
-///     vertices are used directly.
+///     vertices are used (by the robust method, after moving each onto the surface around it in the same way).
+/// A cloud does not tell which side of its surface is outside. If you have a mesh, pass it as one: only then are the two
+/// faces of a thin wall told apart.
 SAStatus sa_icp(const void *data_vertices, size_t data_count, size_t data_stride, const double data_to_common[16],
                 const uint32_t *data_indices, size_t data_index_count,
                 const void *ref_vertices, size_t ref_count, size_t ref_stride, const double ref_to_common[16],
@@ -99,8 +108,9 @@ SAStatus sa_icp(const void *data_vertices, size_t data_count, size_t data_stride
                 const SAICPParams *params, SAProgress progress, SAIteration iteration, void *context, SAResult *result);
 
 /// Nearest-point index for one reference (mesh: triangle BVH; point cloud: k-d tree), built in its own storage
-/// coordinates and reusable. Read-only: it may be used concurrently by multiple threads and multiple sa_icp_indexed
-/// calls. Vertices are copied; indices are not, and must remain valid until the index is freed.
+/// coordinates and reusable. It may be used concurrently by multiple threads and multiple sa_icp_indexed calls.
+/// Vertices are copied; indices are not, and must remain valid until the index is freed.
+/// Returns NULL if there is not a single valid vertex, or not enough memory.
 typedef struct SAIndex SAIndex;
 SAIndex *sa_index_create(const void *vertices, size_t count, size_t stride, const uint32_t *indices, size_t index_count,
                          int32_t max_thread_count);
@@ -116,7 +126,7 @@ SAStatus sa_icp_indexed(const void *data_vertices, size_t data_count, size_t dat
                         SAResult *result);
 
 /// Coarse alignment from picked point pairs (Horn's method). The two point sets correspond one-to-one, with at least 3
-/// pairs; coordinates are x/y/z double triples in the common frame.
+/// pairs; coordinates are x/y/z double triples in the common frame. A pair with an invalid point is left out.
 SAStatus sa_align_point_pairs(const double *data_points, const double *ref_points, size_t pair_count,
                               int32_t fixed_scale, SAResult *result);
 
@@ -129,6 +139,7 @@ SAStatus sa_align_point_pairs(const double *data_points, const double *ref_point
 /// Coordinate and matrix conventions are the same as for sa_icp.
 /// If max_search_distance > 0, distances beyond it are not computed (those points get a result no smaller than that
 /// value), which makes regions far from the reference surface much faster.
+/// Invalid vertices of compared get NaN.
 SAStatus sa_distances(const void *compared_vertices, size_t compared_count, size_t compared_stride,
                       const double compared_to_common[16],
                       const void *ref_vertices, size_t ref_count, size_t ref_stride, const double ref_to_common[16],
@@ -184,7 +195,7 @@ typedef struct {
     /// those normals. 0 when tilt is not matched.
     double tilt_mean;
     /// Fraction (0-1) of the engaged boundary where the inner side of the mesh pokes through to the back of the
-    /// reference surface.
+    /// reference surface. Always 0 on point clouds, which do not tell front from back.
     double penetration;
     /// Number of degrees of freedom pinned down by these constraints (0-6). The remaining degrees of freedom are held
     /// fixed during the solve and left for the user to decide.
@@ -202,8 +213,8 @@ typedef struct {
 /// target_normals: may be NULL. Otherwise one direction per boundary point (storage coordinates, x/y/z Float32); with
 ///   match_tilt, the reference surface normal is made to agree with it (used to "keep the current tilt"); a point
 ///   whose three components are all 0 does not constrain tilt.
-/// out_gaps: may be NULL. Signed distance from each boundary point to the reference surface; NaN for points that are
-///   not engaged.
+/// out_gaps: may be NULL. Signed distance from each boundary point to the reference surface (to a point cloud: never
+///   negative); NaN for points that are not engaged.
 /// out_ref_normals: may be NULL. Reference surface normal at each boundary point, expressed in the seam's storage
 ///   coordinates (at the solved pose); 0 for points that are not engaged.
 /// Returns SA_NOTHING_TO_DO, with matrix set to the identity, if no boundary point is within the capture distance.
@@ -220,7 +231,7 @@ SAStatus sa_mate(const SASeam *seam, const double seam_to_common[16],
 /// index is this mesh's own index (built by sa_index_create, in storage coordinates). vertices is the same vertex data;
 /// normals are Int8x3 (normalized to +/-127), located normal_offset bytes into each vertex record. Results are written
 /// to out_thickness (length count, in storage-coordinate length units); vertices whose ray reaches max_thickness
-/// without hitting a surface (open thin shells, outward-facing sides) get NaN.
+/// without hitting a surface (open thin shells, outward-facing sides) get NaN, and so do invalid vertices.
 SAStatus sa_thickness(const SAIndex *index, const void *vertices, size_t count, size_t stride, size_t normal_offset,
                       double max_thickness, int32_t max_thread_count, float *out_thickness);
 
@@ -247,7 +258,8 @@ typedef struct {
 } SAStabilityResult;
 
 /// Finds nearest points on the reference surface for the data vertices (sampling at most max_points of them); pairs
-/// farther apart than max_distance are ignored. Reference conventions are the same as for sa_icp_indexed.
+/// farther apart than max_distance are ignored. Reference conventions are the same as for sa_icp_indexed, including the
+/// estimated surface of point clouds.
 /// Returns SA_NOTHING_TO_DO if there are not enough pairs (fewer than 12).
 SAStatus sa_stability(const void *data_vertices, size_t data_count, size_t data_stride, const double data_to_common[16],
                       const SAIndex *const *references, const double *ref_to_common, size_t reference_count,
@@ -341,7 +353,7 @@ typedef struct {
     int32_t status;
 } SAGlobalResult;
 
-/// Global alignment of `count` overlapping objects.
+/// Global alignment of `count` overlapping objects: meshes, point clouds, or some of each.
 ///
 /// Each round: find pairs whose surfaces really overlap (bounding boxes, then a coarse voxel grid with rough normal
 /// directions), run robust point-to-plane ICP on every such pair in parallel, and solve all poses together as a pose

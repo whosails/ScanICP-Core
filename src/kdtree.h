@@ -78,6 +78,27 @@ public:
         return r.found;
     }
 
+    /// The nearest point closer than a given distance: returns false if there is none. Much cheaper than knnSearch for
+    /// query points far away from all points.
+    bool nearestWithin(const Scalar *query, Scalar squareLimit, uint32_t &index, Scalar &squareDistance) const {
+        if (ids_.empty()) return false;
+        uint32_t nearest = 0;
+        Scalar best = squareLimit;
+        Result r{&nearest, &best, 1, 1};
+        Scalar dists[3];
+        Scalar lower = 0;
+        for (int d = 0; d < 3; ++d) {
+            const Scalar e = query[d] < lo_[d] ? lo_[d] - query[d] : (query[d] > hi_[d] ? query[d] - hi_[d] : Scalar(0));
+            dists[d] = e * e;
+            lower += dists[d];
+        }
+        if (lower < squareLimit) search(0, query, lower, dists, r);
+        if (!(best < squareLimit)) return false;
+        index = nearest;
+        squareDistance = best;
+        return true;
+    }
+
 private:
     struct Node {
         // Internal node: left / right are child node indices, dim is the split dimension,

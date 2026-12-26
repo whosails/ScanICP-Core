@@ -15,14 +15,19 @@
 //   - Closest point on a triangle: Ericson, "Real-Time Collision Detection", 5.1.5.
 //   - Uniform mesh surface sampling: area-weighted triangle selection, uniformly distributed barycentric coordinates
 //     within each triangle (Osada et al., "Shape Distributions", 2002).
+#if defined(_MSC_VER) && !defined(_CRT_SECURE_NO_WARNINGS)
+#define _CRT_SECURE_NO_WARNINGS // Visual Studio can treat std::getenv as an error
+#endif
+
 #include "scanalign.h"
 
 #include "kdtree.h"
+#include "local_planes.h"
+#include "points.h"
 
 #include <algorithm>
-#include <atomic>
-#include <thread>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -33,9 +38,14 @@
 #include <memory>
 #include <new>
 #include <random>
+#include <thread>
+#include <utility>
 #include <vector>
 
 namespace {
+
+using scanalign::isFinite;
+using scanalign::kPi;
 
 // Number of points sampled on the surface when the moving object is a mesh.
 const unsigned kSampledPointsOnDataMesh = 50000;
@@ -71,7 +81,7 @@ void setIdentity(SAResult *r) {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Rigid fit (Horn's closed-form quaternion solution): find s, R, T minimizing Σ|s·R·from + T − to|².
+// Rigid fit (Horn's closed-form quaternion solution): find s, R, T minimizing sum |s R from + T - to|^2.
 // Double precision throughout.
 // ---------------------------------------------------------------------------------------------
 
@@ -81,7 +91,7 @@ struct Fit {
     double s = 1;
 };
 
-// Eigendecomposition of a 4×4 real symmetric matrix (cyclic Jacobi rotations). Returns the unit eigenvector of the
+// Eigendecomposition of a 4x4 real symmetric matrix (cyclic Jacobi rotations). Returns the unit eigenvector of the
 // largest eigenvalue.
 bool largestEigenvector4(double a[4][4], double out[4]) {
     double v[4][4] = {{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}, {0, 0, 0, 1}};
@@ -98,12 +108,12 @@ bool largestEigenvector4(double a[4][4], double out[4]) {
                 const double theta = (a[q][q] - a[p][p]) / (2 * a[p][q]);
                 const double t = (theta >= 0 ? 1.0 : -1.0) / (std::abs(theta) + std::sqrt(theta * theta + 1));
                 const double c = 1 / std::sqrt(t * t + 1), sn = t * c;
-                for (int k = 0; k < 4; ++k) { // A ← A·J
+                for (int k = 0; k < 4; ++k) { // A = A J
                     const double akp = a[k][p], akq = a[k][q];
                     a[k][p] = c * akp - sn * akq;
                     a[k][q] = sn * akp + c * akq;
                 }
-                for (int k = 0; k < 4; ++k) { // A ← Jᵀ·A
+                for (int k = 0; k < 4; ++k) { // A = J^T A
                     const double apk = a[p][k], aqk = a[q][k];
                     a[p][k] = c * apk - sn * aqk;
                     a[q][k] = sn * apk + c * aqk;
@@ -133,7 +143,7 @@ bool fitRigid(const double *from, const double *to, size_t count, bool fixedScal
         for (int k = 0; k < 3; ++k) { cf[k] += from[i * 3 + k]; ct[k] += to[i * 3 + k]; }
     for (int k = 0; k < 3; ++k) { cf[k] /= count; ct[k] /= count; }
 
-    // Cross-covariance S[a][b] = Σ from'_a · to'_b, plus the spread of from.
+    // Cross-covariance S[a][b] = sum of from'_a to'_b, plus the spread of from.
     double S[3][3] = {{0, 0, 0}, {0, 0, 0}, {0, 0, 0}}, spread = 0;
     for (size_t i = 0; i < count; ++i) {
         const double f[3] = {from[i * 3] - cf[0], from[i * 3 + 1] - cf[1], from[i * 3 + 2] - cf[2]};
@@ -159,7 +169,7 @@ bool fitRigid(const double *from, const double *to, size_t count, bool fixedScal
 
     fit.s = 1;
     if (!fixedScale) {
-        // Scale minimizing the residual: Σ to'·(R·from') / Σ|from'|².
+        // Scale minimizing the residual: sum of to' . (R from') / sum of |from'|^2.
         double numerator = 0;
         for (int a = 0; a < 3; ++a)
             for (int b = 0; b < 3; ++b) numerator += fit.R[b][a] * S[a][b];
@@ -201,6 +211,7 @@ std::vector<double> sampleMeshSurface(const void *vertices, size_t count, size_t
     const size_t triangles = indexCount / 3;
     std::vector<double> cumulative(triangles);
     double total = 0;
+    size_t last = 0; // the last triangle that counts
     for (size_t t = 0; t < triangles; ++t) {
         const uint32_t *v = indices + t * 3;
         if (v[0] < count && v[1] < count && v[2] < count) {
@@ -209,7 +220,7 @@ std::vector<double> sampleMeshSurface(const void *vertices, size_t count, size_t
             const double e1[3] = {b[0] - a[0], b[1] - a[1], b[2] - a[2]}, e2[3] = {c[0] - a[0], c[1] - a[1], c[2] - a[2]};
             const double nx = e1[1] * e2[2] - e1[2] * e2[1], ny = e1[2] * e2[0] - e1[0] * e2[2], nz = e1[0] * e2[1] - e1[1] * e2[0];
             const double area = 0.5 * std::sqrt(nx * nx + ny * ny + nz * nz);
-            if (std::isfinite(area)) total += area;
+            if (std::isfinite(area) && area > 0) { total += area; last = t; }
         }
         cumulative[t] = total;
     }
@@ -221,11 +232,11 @@ std::vector<double> sampleMeshSurface(const void *vertices, size_t count, size_t
     for (size_t k = 0; k < samples; ++k) {
         const double target = unit(rng) * total;
         size_t t = static_cast<size_t>(std::upper_bound(cumulative.begin(), cumulative.end(), target) - cumulative.begin());
-        if (t >= triangles) t = triangles - 1;
+        if (t >= triangles) t = last;
         const uint32_t *v = indices + t * 3;
         double a[3], b[3], c[3];
         vertex(v[0], a); vertex(v[1], b); vertex(v[2], c);
-        // Uniform barycentric coordinates: (1−√r1, √r1·(1−r2), √r1·r2).
+        // Uniform barycentric coordinates: (1 - sqrt(r1), sqrt(r1) (1 - r2), sqrt(r1) r2).
         const double root = std::sqrt(unit(rng)), r2 = unit(rng);
         const double wa = 1 - root, wb = root * (1 - r2), wc = root * r2;
         const double x = wa * a[0] + wb * b[0] + wc * c[0], y = wa * a[1] + wb * b[1] + wc * c[1],
@@ -277,6 +288,7 @@ namespace {
 using RefTree = scanalign::KDTree3<float>;
 
 struct V3 { double x, y, z; };
+inline bool isFinite(V3 p) { return std::isfinite(p.x) && std::isfinite(p.y) && std::isfinite(p.z); }
 inline V3 sub(V3 a, V3 b) { return {a.x - b.x, a.y - b.y, a.z - b.z}; }
 inline V3 add(V3 a, V3 b) { return {a.x + b.x, a.y + b.y, a.z + b.z}; }
 inline V3 mul(V3 a, double k) { return {a.x * k, a.y * k, a.z * k}; }
@@ -304,8 +316,10 @@ V3 closestOnTriangle(V3 p, V3 a, V3 b, V3 c) {
     return add(a, add(mul(ab, vb / denom), mul(ac, vc / denom)));
 }
 
-/// Closest-point index of the reference object: built once, read-only afterwards, safe to query from multiple threads.
-/// Mesh: BVH over triangles, queries return the true closest point on the surface; point cloud: k-d tree of vertices.
+/// Closest-point index of the reference object: built once, safe to query from multiple threads afterwards.
+/// Mesh: BVH over triangles, queries return the true closest point on the surface.
+/// Point cloud: k-d tree of the vertices. Queries that ask for a normal get the closest point on the surface the
+/// vertices were sampled from, as far as it can be told from their neighbours; other queries get the closest vertex.
 struct ReferenceIndex {
     struct Node {
         float lo[3], hi[3];
@@ -315,12 +329,50 @@ struct ReferenceIndex {
     static constexpr uint32_t kLeafSize = 8;
 
     std::vector<float> points;       // common frame, xyz
+    bool allFinite = true;           // no invalid points among them (see isFinite)
     const uint32_t *indices = nullptr;
     size_t triangleCount = 0;
     std::vector<uint32_t> triangles; // triangle indices in BVH leaves
     std::vector<Node> nodes;
     std::atomic<uint32_t> nodeCount{0};
     std::unique_ptr<RefTree> tree;
+
+    /// Point cloud: the surface around a vertex (see LocalPlane). reach = 0: there is none (single points, points in a
+    /// row).
+    struct Plane { float normal[3], offset, reach; };
+    size_t neighbours = scanalign::kNeighbours; // to fit them from
+    double maxReach = 0;
+    // An alignment comes back to the same vertices in every iteration, so the planes are kept once they are fitted. Each
+    // vertex has a slot for that; in large clouds several of them share one, which belongs to whichever comes first.
+    struct Slot {
+        std::atomic<uint64_t> owner; // vertex index + 1; 0: free
+        Plane plane;
+    };
+    static constexpr uint64_t kBeingWritten = ~uint64_t(0);
+    static constexpr int kMostSlotsLog2 = 20;
+    std::unique_ptr<Slot[]> slots;
+    bool sharedSlots = false;
+
+    bool isCloud() const { return triangles.empty(); }
+
+    Plane planeAt(uint32_t i) const {
+        Slot &slot = slots[sharedSlots ? (i * 2654435769u) >> (32 - kMostSlotsLog2) : i];
+        const uint64_t owner = slot.owner.load(std::memory_order_acquire);
+        if (owner == uint64_t(i) + 1) return slot.plane; // never changes again
+        Plane plane{};
+        scanalign::LocalPlane fit;
+        if (scanalign::fitLocalPlane(*tree, points.data(), &points[static_cast<size_t>(i) * 3], neighbours, fit)) {
+            for (int k = 0; k < 3; ++k) plane.normal[k] = static_cast<float>(fit.normal[k]);
+            plane.offset = static_cast<float>(fit.offset);
+            plane.reach = static_cast<float>(fit.reach);
+        }
+        uint64_t expected = 0;
+        if (owner == 0 && slot.owner.compare_exchange_strong(expected, kBeingWritten, std::memory_order_relaxed)) {
+            slot.plane = plane;
+            slot.owner.store(uint64_t(i) + 1, std::memory_order_release);
+        }
+        return plane;
+    }
 
     V3 point(uint32_t i) const { return {points[i * 3], points[i * 3 + 1], points[i * 3 + 2]}; }
     float centroid(uint32_t t, int axis) const {
@@ -365,14 +417,17 @@ struct ReferenceIndex {
         }
     }
 
-    void build(unsigned threads) {
-        const size_t n = points.size() / 3;
+    /// surface: whether queries will ask for normals (only matters for point clouds).
+    /// Returns false if there is nothing to index: not a single valid triangle or vertex.
+    bool build(unsigned threads, bool surface = true) {
+        size_t n = points.size() / 3;
         if (indices && triangleCount > 0) {
-            // Skip triangles with out-of-range indices and degenerate triangles.
+            // Skip triangles with out-of-range indices or invalid vertices.
+            auto usable = [&](uint32_t i) { return i < n && (allFinite || isFinite(&points[static_cast<size_t>(i) * 3])); };
             triangles.reserve(triangleCount);
             for (size_t t = 0; t < triangleCount; ++t) {
                 const uint32_t *v = indices + t * 3;
-                if (v[0] < n && v[1] < n && v[2] < n) triangles.push_back(static_cast<uint32_t>(t));
+                if (usable(v[0]) && usable(v[1]) && usable(v[2])) triangles.push_back(static_cast<uint32_t>(t));
             }
         }
         if (!triangles.empty()) {
@@ -382,10 +437,38 @@ struct ReferenceIndex {
             int depth = 0;
             while ((1u << depth) < threads) ++depth;
             buildNode(0, 0, static_cast<uint32_t>(triangles.size()), depth);
-            return;
+            return true;
         }
+        if (!allFinite) {
+            size_t kept = 0;
+            for (size_t i = 0; i < n; ++i) {
+                if (!isFinite(&points[i * 3])) continue;
+                for (int a = 0; a < 3; ++a) points[kept * 3 + a] = points[i * 3 + a];
+                ++kept;
+            }
+            points.resize(kept * 3);
+            n = kept;
+        }
+        if (n == 0) return false;
         const float *source = points.data();
         tree.reset(new RefTree(n, [source](size_t i, size_t d) { return source[i * 3 + d]; }, 16, threads));
+        if (!surface) return true;
+        sharedSlots = n > (size_t(1) << kMostSlotsLog2);
+        slots.reset(new Slot[sharedSlots ? size_t(1) << kMostSlotsLog2 : n]());
+        neighbours = scanalign::neighboursForNoise(*tree, source, n);
+        // Upper limit for the reach, from a few hundred vertices all over the cloud. Queries have to look that much
+        // farther than the distance they are interested in, so stray points far from everything must not set it.
+        std::vector<double> reaches;
+        for (size_t k = 0, probes = std::min<size_t>(n, 512); k < probes; ++k) {
+            const Plane plane = planeAt(static_cast<uint32_t>(k * (n / probes)));
+            if (plane.reach > 0) reaches.push_back(plane.reach);
+        }
+        if (!reaches.empty()) {
+            const size_t high = reaches.size() * 9 / 10;
+            std::nth_element(reaches.begin(), reaches.begin() + high, reaches.end());
+            maxReach = 2 * reaches[high];
+        }
+        return true;
     }
 
     static double boxDistance(const Node &n, V3 p) {
@@ -402,24 +485,45 @@ struct ReferenceIndex {
     /// limit: only look for squared distances below it (if none is found, squareDistance stays at limit).
     /// side: if non-null, reports which side of the closest triangle p lies on (+1 normal side, -1 back). When the closest
     /// point lies on an edge or vertex and several faces are equally close, the face whose normal best agrees with the
-    /// direction "closest point → p" decides, so the sign does not flicker along edges.
+    /// direction "closest point -> p" decides, so the sign does not flicker along edges.
+    /// normal: if non-null, receives the unit normal there (zero if there is none). A point cloud does not know its
+    /// outside, so its normals point to either side: see isCloud().
     V3 closest(V3 p, double &squareDistance, double limit = std::numeric_limits<double>::max(), int *side = nullptr,
                V3 *normal = nullptr) const {
         if (normal) *normal = V3{0, 0, 0};
-        if (triangles.empty()) {
+        if (isCloud()) {
+            if (side) *side = 1;
+            const bool onSurface = normal && slots;
             uint32_t nearest = 0;
             float d2 = 0;
             const float query[3] = {static_cast<float>(p.x), static_cast<float>(p.y), static_cast<float>(p.z)};
-            tree->knnSearch(query, 1, &nearest, &d2);
-            const V3 q = point(nearest);
-            squareDistance = std::min(limit, dot(sub(q, p), sub(q, p)));
-            if (side) *side = 1;
+            // The surface may be within the limit where the closest vertex is not: look farther by the spacing of the points.
+            const double bound = onSurface ? limit + maxReach * maxReach : limit;
+            const float farthest = std::numeric_limits<float>::max();
+            if (!tree->nearestWithin(query, bound < farthest ? static_cast<float>(bound) : farthest, nearest, d2)) {
+                squareDistance = limit;
+                return p;
+            }
+            const V3 q = point(nearest), offset = sub(p, q);
+            const double direct = dot(offset, offset);
+            const Plane plane = onSurface ? planeAt(nearest) : Plane{};
+            if (plane.reach > 0) {
+                const V3 n{plane.normal[0], plane.normal[1], plane.normal[2]};
+                const double height = dot(n, offset), along = height - plane.offset;
+                const double reach = std::min<double>(plane.reach, maxReach);
+                *normal = n;
+                if (direct - height * height <= reach * reach) {
+                    squareDistance = std::min(limit, along * along);
+                    return sub(p, mul(n, along));
+                }
+            }
+            squareDistance = std::min(limit, direct);
             return q;
         }
         V3 best = p;
         double bestD = limit;
         uint32_t bestTriangle = 0xFFFFFFFFu;
-        double bestFacing = -1; // |n·(p−q)|² / |n|², only used when side is non-null
+        double bestFacing = -1; // |n . (p - q)|^2 / |n|^2, only used when side is non-null
         double facingSign = 1;
         struct Entry { uint32_t node; double distance; };
         Entry stack[96];
@@ -491,7 +595,7 @@ template <class F> void parallelChunks(size_t count, unsigned threads, F body) {
     for (auto &th : pool) th.join();
 }
 
-// Column-major 4×4: out = a * b
+// Column-major 4x4: out = a * b
 void multiply4(const double a[16], const double b[16], double out[16]) {
     double r[16];
     for (int c = 0; c < 4; ++c)
@@ -508,7 +612,7 @@ void multiply4(const double a[16], const double b[16], double out[16]) {
 
 namespace {
 
-// 6×6 symmetric positive definite system (Cholesky). Returns false on failure.
+// 6x6 symmetric positive definite system (Cholesky). Returns false on failure.
 bool solve6(double A[6][6], const double b[6], double x[6]) {
     double L[6][6] = {};
     for (int i = 0; i < 6; ++i)
@@ -536,25 +640,40 @@ bool solve6(double A[6][6], const double b[6], double x[6]) {
     return true;
 }
 
+/// Closest point on the reference: (p, squared distance: in: search limit, out: distance, normal, oriented). normal and
+/// oriented may be null together; oriented becomes false if the normal may point to either side (point clouds).
+using ClosestPoint = std::function<V3(V3, double &, V3 *, bool *)>;
+
+/// Where the moving object's sample points come from: normals of a mesh point to its outside, those of a point cloud to
+/// either side, and may be missing (zero).
+enum class Sampled { mesh, cloud, cloudWithoutNormals };
+
+/// Do the two surfaces of a pair face the same way (within 60 degrees)? As far as that is known.
+inline bool sameFacing(V3 moving, Sampled sampled, V3 reference, bool referenceOriented) {
+    const double c = dot(moving, reference);
+    if (sampled == Sampled::mesh) return (referenceOriented ? c : std::abs(c)) > 0.5;
+    return std::abs(c) > 0.5 || dot(moving, moving) < 0.5;
+}
+
 /// Robust point-to-plane ICP (method = 1).
 ///
-/// Each iteration: closest points → drop pairs beyond the reference surface boundary (large angle between the
-/// closest-point direction and the face normal) → trim by overlap ratio →
+/// Each iteration: closest points -> drop pairs beyond the reference surface boundary (large angle between the
+/// closest-point direction and the face normal) -> trim by overlap ratio ->
 /// estimate the noise level from the median residual and weight each pair with Tukey's biweight (large residuals are
-/// automatically down-weighted to 0) →
+/// automatically down-weighted to 0) ->
 /// solve the linearized point-to-plane least squares (Chen & Medioni 1992; small-angle linearization per Low 2004)
 /// for one rigid-transform step.
-/// Stops when the step becomes negligible. If the reference has no faces (point cloud), those pairs are treated as
-/// point-to-point.
-SAStatus icpRobustRun(const std::vector<double> &source, const std::vector<double> &sourceNormals, unsigned threads,
+/// Stops when the step becomes negligible. Pairs without a reference normal (points of a cloud that do not lie on a
+/// surface) are treated as point-to-point.
+SAStatus icpRobustRun(const std::vector<double> &source, const std::vector<double> &sourceNormals, Sampled sampled, unsigned threads,
                       const SAICPParams *in, Progress &callback,
                       SAIteration iteration_callback, void *context,
-                      const std::function<V3(V3, double &, V3 *)> &closestPoint, SAResult *result,
+                      const ClosestPoint &closestPoint, SAResult *result,
                       double gateFraction, double *finalSigma) {
     const size_t count = source.size() / 3;
     const bool byIterations = in->convergence_type == 1;
     const unsigned maxIterations = byIterations ? std::max<unsigned>(in->max_iterations, 1) : 300;
-    const bool haveSourceNormals = sourceNormals.size() == source.size();
+    const bool haveSourceNormals = sampled != Sampled::cloudWithoutNormals;
     const double overlap = std::min(std::max(in->final_overlap_ratio, 0.01), 1.0);
 
     // Object size: converts "how much it rotated" into "how far the farthest point moved".
@@ -619,8 +738,9 @@ SAStatus icpRobustRun(const std::vector<double> &source, const std::vector<doubl
                         const V3 p{m[0] * x + m[4] * y + m[8] * z + m[12], m[1] * x + m[5] * y + m[9] * z + m[13],
                                    m[2] * x + m[6] * y + m[10] * z + m[14]};
                         V3 n{0, 0, 0};
+                        bool oriented = true;
                         squareDistances[i] = limit2;
-                        const V3 q = closestPoint(p, squareDistances[i], &n);
+                        const V3 q = closestPoint(p, squareDistances[i], &n, &oriented);
                         current[i * 3] = p.x; current[i * 3 + 1] = p.y; current[i * 3 + 2] = p.z;
                         closest[i * 3] = q.x; closest[i * 3 + 1] = q.y; closest[i * 3 + 2] = q.z;
                         normals[i * 3] = n.x; normals[i * 3 + 1] = n.y; normals[i * 3 + 2] = n.z;
@@ -628,16 +748,16 @@ SAStatus icpRobustRun(const std::vector<double> &source, const std::vector<doubl
                         const bool hasNormal = dot(n, n) > 0.5;
                         const double along = hasNormal ? dot(n, offset) : std::sqrt(squareDistances[i]);
                         residual[i] = along;
-                        // When the closest point is inside a face, the direction "point → closest point" is the face normal. A large
+                        // When the closest point is inside a face, the direction "point -> closest point" is the face normal. A large
                         // deviation means the closest point lies on the edge of the reference surface,
                         // i.e. the point is actually outside the reference surface and should not take part.
                         bool ok = !hasNormal || along * along >= 0.25 * squareDistances[i];
                         if (ok && hasNormal && haveSourceNormals) {
-                            // Both faces must face the same way (within 60°): the two sides of a thin plate, or a shell and the structure
+                            // Both faces must face the same way (within 60 degrees): the two sides of a thin plate, or a shell and the structure
                             // behind it, must not be paired.
                             const double a = sourceNormals[i * 3], b = sourceNormals[i * 3 + 1], c = sourceNormals[i * 3 + 2];
                             const V3 s{m[0] * a + m[4] * b + m[8] * c, m[1] * a + m[5] * b + m[9] * c, m[2] * a + m[6] * b + m[10] * c};
-                            ok = dot(s, n) > 0.5;
+                            ok = sameFacing(s, sampled, n, oriented);
                         }
                         usable[i] = ok;
                     }
@@ -650,7 +770,7 @@ SAStatus icpRobustRun(const std::vector<double> &source, const std::vector<doubl
             if (kept.size() >= minimumPairs || gate > 4 * radius) break;
             gate *= 2;
             ++traceWidenings;
-            // In global alignment (min_point_count > 0): the largest starting gate is 0.08 × radius; if there are still not
+            // In global alignment (min_point_count > 0): the largest starting gate is 0.08 x radius; if there are still not
             // enough pairs within it, the two surfaces simply don't touch.
             // Widening further makes each iteration's closest-point query ever more expensive (on Lucy, one such pass takes
             // 0.7 s per iteration, and a single pair drags the whole round past the 15 s watchdog).
@@ -666,7 +786,7 @@ SAStatus icpRobustRun(const std::vector<double> &source, const std::vector<doubl
             }
         }
 
-        // Noise level: lower quartile of |residual| ÷ 0.3186 (equals the standard deviation for a normal distribution).
+        // Noise level: lower quartile of |residual| / 0.3186 (equals the standard deviation for a normal distribution).
         // The lower quartile is used instead of the median
         // because pairs outside the overlap region are still mixed in within the gate; their large residuals would pull the
         // median up.
@@ -677,7 +797,7 @@ SAStatus icpRobustRun(const std::vector<double> &source, const std::vector<doubl
         if (sigma < radius * 1e-6) {
             // Noise-free data (CAD vs. CAD): most points already fit exactly, the lower quartile is 0, and the remaining points
             // not yet in place would all be discarded as outliers.
-            // In that case use the 90th percentile instead (÷ 1.645 equals the standard deviation for a normal distribution).
+            // In that case use the 90th percentile instead (/ 1.645 equals the standard deviation for a normal distribution).
             const size_t k = std::min(sorted.size() - 1, sorted.size() * 9 / 10);
             std::nth_element(sorted.begin(), sorted.begin() + k, sorted.end());
             sigma = std::max(sorted[k] / 1.645, radius * 1e-9);
@@ -697,14 +817,14 @@ SAStatus icpRobustRun(const std::vector<double> &source, const std::vector<doubl
             sumSquares += squareDistances[i];
             ++used;
             if (dot(n, n) > 0.5) {
-                // residual r + ω·(p×n) + t·n
+                // residual r + omega . (p x n) + t . n
                 const double a[6] = {p.y * n.z - p.z * n.y, p.z * n.x - p.x * n.z, p.x * n.y - p.y * n.x, n.x, n.y, n.z};
                 for (int row = 0; row < 6; ++row) {
                     g[row] -= w * a[row] * r;
                     for (int col = 0; col <= row; ++col) A[row][col] += w * a[row] * a[col];
                 }
             } else {
-                // Point-to-point: one row per axis. Residual (p−q)_k + (ω×p)_k + t_k
+                // Point-to-point: one row per axis. Residual (p - q)_k + (omega x p)_k + t_k
                 const V3 q = sub(V3{closest[i * 3], closest[i * 3 + 1], closest[i * 3 + 2]}, centre);
                 const double d[3] = {p.x - q.x, p.y - q.y, p.z - q.z};
                 const double rows[3][6] = {{0, p.z, -p.y, 1, 0, 0}, {-p.z, 0, p.x, 0, 1, 0}, {p.y, -p.x, 0, 0, 0, 1}};
@@ -721,13 +841,13 @@ SAStatus icpRobustRun(const std::vector<double> &source, const std::vector<doubl
         if (in->min_point_count > 0 && iteration >= 12 && used < in->min_point_count) return SA_FAILED;
         // Likewise only in global alignment (min_point_count > 0): in a pass where the two surfaces cannot fit at all, the
         // noise estimate stays at tens of mm and the gate never comes down,
-        // so it wobbles in place for up to 300 iterations (5–15 s per pass on Lucy), and the result is discarded for its
+        // so it wobbles in place for up to 300 iterations (5-15 s per pass on Lucy), and the result is discarded for its
         // large RMS anyway.
-        // ① A pass starting from a large gate (≥ 0.05 × radius): if it converges, the gate shrinks 25% per iteration and
-        //    reaches a few times the noise within 20 iterations (50 mm → 0.2 mm on Lucy);
+        // (1) A pass starting from a large gate (>= 0.05 x radius): if it converges, the gate shrinks 25% per iteration and
+        //    reaches a few times the noise within 20 iterations (50 mm -> 0.2 mm on Lucy);
         //    give up if after 24 iterations it is still above 1/4 of its starting value. Passes starting from a small gate
         //    skip this check (their starting value is already close to a few times the noise).
-        // ② Any pass gives up if not converged after 60 iterations (passes that converge on Lucy take at most 34).
+        // (2) Any pass gives up if not converged after 60 iterations (passes that converge on Lucy take at most 34).
         if (in->min_point_count > 0) {
             if (startGate >= 0.05 * radius && iteration >= 24 && gate > 0.25 * startGate) return SA_FAILED;
             if (iteration >= 60) return SA_FAILED;
@@ -739,7 +859,7 @@ SAStatus icpRobustRun(const std::vector<double> &source, const std::vector<doubl
         if (iteration >= maxIterations) break;
 
         // Unconstrained directions (e.g. a whole plane can slide freely) get a little damping to keep them in place.
-        // The three rotation terms have units of length², translation 1; damping is scaled to each one's magnitude.
+        // The three rotation terms have units of length^2, translation 1; damping is scaled to each one's magnitude.
         double trace = 0;
         for (int k = 3; k < 6; ++k) trace += A[k][k];
         for (int row = 0; row < 6; ++row)
@@ -749,7 +869,7 @@ SAStatus icpRobustRun(const std::vector<double> &source, const std::vector<doubl
         double x[6];
         if (!solve6(A, g, x)) return SA_FAILED;
 
-        // Small rotation vector → exact rotation matrix (Rodrigues).
+        // Small rotation vector -> exact rotation matrix (Rodrigues).
         const double angle = std::sqrt(x[0] * x[0] + x[1] * x[1] + x[2] * x[2]);
         double R[3][3] = {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}};
         if (angle > 1e-15) {
@@ -759,7 +879,7 @@ SAStatus icpRobustRun(const std::vector<double> &source, const std::vector<doubl
             R[1][0] = t * kx * ky + s * kz; R[1][1] = t * ky * ky + c;      R[1][2] = t * ky * kz - s * kx;
             R[2][0] = t * kx * kz - s * ky; R[2][1] = t * ky * kz + s * kx; R[2][2] = t * kz * kz + c;
         }
-        // This step rotates about centre, then translates: p ↦ R·(p − centre) + centre + t
+        // This step rotates about centre, then translates: p -> R (p - centre) + centre + t
         double step[16] = {R[0][0], R[1][0], R[2][0], 0, R[0][1], R[1][1], R[2][1], 0, R[0][2], R[1][2], R[2][2], 0, 0, 0, 0, 1};
         const double c0[3] = {centre.x, centre.y, centre.z};
         for (int r = 0; r < 3; ++r) step[12 + r] = c0[r] + x[3 + r] - (R[r][0] * c0[0] + R[r][1] * c0[1] + R[r][2] * c0[2]);
@@ -772,8 +892,8 @@ SAStatus icpRobustRun(const std::vector<double> &source, const std::vector<doubl
         // Threshold is 0.2% of the noise level: below that it is only jitter from pairs hopping between adjacent triangles.
         const double tolerance = std::max(radius * 1e-8, sigma * 2e-3);
         smallSteps = moved < tolerance ? smallSteps + 1 : 0;
-        // The gate tightens with the noise level (at most 25% per iteration, never widening): 7σ is slightly wider than
-        // Tukey's cutoff (4.685σ).
+        // The gate tightens with the noise level (at most 25% per iteration, never widening): 7 sigma is slightly wider than
+        // Tukey's cutoff (4.685 sigma).
         const double nextGate = std::max(gateFloor, std::min(gate, std::max(0.75 * gate, 7.0 * sigma)));
         const bool gateSettled = nextGate > 0.98 * gate;
         gate = nextGate;
@@ -822,16 +942,16 @@ namespace {
 ///
 /// With only partial overlap, a large gate gets pulled off by the non-overlapping parts, while a small gate may miss
 /// the true overlap region, and there is no telling in advance
-/// which one is right. So try them all and measure with the same ruler: the number of samples within τ (3× the
+/// which one is right. So try them all and measure with the same ruler: the number of samples within tau (3 x the
 /// smallest noise level) of the reference surface with consistent face orientation.
-/// At the truly aligned pose almost every point in the overlap is within τ; at a misaligned pose only the few points
+/// At the truly aligned pose almost every point in the overlap is within tau; at a misaligned pose only the few points
 /// where the two surfaces intersect are.
-SAStatus icpRobust(const std::vector<double> &source, const std::vector<double> &sourceNormals, unsigned threads,
+SAStatus icpRobust(const std::vector<double> &source, const std::vector<double> &sourceNormals, Sampled sampled, unsigned threads,
                    const SAICPParams *in, Progress &callback,
                    SAIteration iteration_callback, void *context,
-                   const std::function<V3(V3, double &, V3 *)> &closestPoint, SAResult *result) {
+                   const ClosestPoint &closestPoint, SAResult *result) {
     const size_t count = source.size() / 3;
-    const bool haveNormals = sourceNormals.size() == source.size();
+    const bool haveNormals = sampled != Sampled::cloudWithoutNormals;
     std::vector<double> fractions = {0.08, 0.025, 0.008, 0.0025};
     if (in->convergence_type == 1) fractions = {0.025}; // with a fixed iteration count, run only one pass
     if (in->initial_gate > 0) fractions = {0};          // absolute gate given (already roughly aligned): one pass only; see icpRobustRun for the gate
@@ -842,7 +962,7 @@ SAStatus icpRobust(const std::vector<double> &source, const std::vector<double> 
         Run run{};
         setIdentity(&run.result);
         run.sigma = 0;
-        run.status = icpRobustRun(source, sourceNormals, threads, in, callback, iteration_callback, context, closestPoint,
+        run.status = icpRobustRun(source, sourceNormals, sampled, threads, in, callback, iteration_callback, context, closestPoint,
                                   &run.result, fraction, &run.sigma);
         if (run.status == SA_CANCELLED) return SA_CANCELLED;
         if (run.status == SA_OK || run.status == SA_NOTHING_TO_DO) runs.push_back(run);
@@ -861,8 +981,9 @@ SAStatus icpRobust(const std::vector<double> &source, const std::vector<double> 
                     const V3 p{m[0] * x + m[4] * y + m[8] * z + m[12], m[1] * x + m[5] * y + m[9] * z + m[13],
                                m[2] * x + m[6] * y + m[10] * z + m[14]};
                     V3 n{0, 0, 0};
+                    bool oriented = true;
                     double d2 = limit2;
-                    const V3 q = closestPoint(p, d2, &n);
+                    const V3 q = closestPoint(p, d2, &n, &oriented);
                     bool ok = d2 < limit2;
                     if (ok && dot(n, n) > 0.5) {
                         const double along = dot(n, sub(p, q));
@@ -870,7 +991,7 @@ SAStatus icpRobust(const std::vector<double> &source, const std::vector<double> 
                         if (ok && haveNormals) {
                             const double a = sourceNormals[i * 3], b = sourceNormals[i * 3 + 1], c = sourceNormals[i * 3 + 2];
                             const V3 s{m[0] * a + m[4] * b + m[8] * c, m[1] * a + m[5] * b + m[9] * c, m[2] * a + m[6] * b + m[10] * c};
-                            ok = dot(s, n) > 0.5;
+                            ok = sameFacing(s, sampled, n, oriented);
                         }
                     } else if (ok) {
                         ok = d2 < tau * tau;
@@ -889,15 +1010,75 @@ SAStatus icpRobust(const std::vector<double> &source, const std::vector<double> 
     return best->status;
 }
 
-/// ICP main loop. The caller prepares the reference: prepare is called once after sampling (builds the index;
-/// returns false when out of memory),
-/// closest returns the closest point to a point in the common frame and its squared distance; it is called from
+/// Narrows `candidates` down to a random selection of `limit` of them (without replacement, fixed seed); no change if
+/// there are at most that many. If `total` is larger than `limit`, up to that many are kept, `limit` random ones first.
+void selectPoints(std::vector<uint32_t> &candidates, size_t limit, size_t total = 0) {
+    const size_t count = candidates.size();
+    if (count <= limit) return;
+    const size_t size = std::min(count, std::max(limit, total));
+    std::mt19937 rng(20240229u);
+    for (size_t i = 0; i < size; ++i) { // the first steps of Fisher-Yates
+        std::uniform_int_distribution<size_t> pick(i, count - 1);
+        std::swap(candidates[i], candidates[pick(rng)]);
+    }
+    candidates.resize(size);
+}
+
+/// Sample points of a moving point cloud, xyz in the common frame: up to `limit` of its vertices (valid ones, see
+/// isFinite).
+/// With normals, each vertex is replaced by the point of the surface it belongs to (the same as what
+/// ReferenceIndex::closest does on the other side), and its normal is stored: to either side, zero where there is none.
+void sampleCloud(const void *vertices, size_t count, size_t stride, const double m[16], size_t limit, unsigned threads,
+                 std::vector<double> &points, std::vector<double> *normals) {
+    // The surface is estimated from ten times as many vertices as are needed, not from all of them: that is dense enough,
+    // and a cloud of many million points takes no longer than a small one.
+    const auto *base = static_cast<const unsigned char *>(vertices);
+    std::vector<uint32_t> order;
+    order.reserve(count);
+    for (size_t i = 0; i < count; ++i) {
+        float p[3];
+        std::memcpy(p, base + i * stride, sizeof(p));
+        if (isFinite(p)) order.push_back(static_cast<uint32_t>(i));
+    }
+    selectPoints(order, limit, normals ? 10 * limit : 0);
+    const size_t wanted = std::min(order.size(), limit);
+    std::vector<float> local(order.size() * 3);
+    for (size_t i = 0; i < order.size(); ++i) std::memcpy(&local[i * 3], base + static_cast<size_t>(order[i]) * stride, 3 * sizeof(float));
+    points.resize(wanted * 3);
+    auto place = [&](size_t i, double x, double y, double z) {
+        for (int r = 0; r < 3; ++r) points[i * 3 + r] = m[r] * x + m[4 + r] * y + m[8 + r] * z + m[12 + r];
+    };
+    if (!normals) {
+        for (size_t i = 0; i < wanted; ++i) place(i, local[i * 3], local[i * 3 + 1], local[i * 3 + 2]);
+        return;
+    }
+    normals->assign(wanted * 3, 0);
+    const RefTree tree(order.size(), [&](size_t i, size_t d) { return local[i * 3 + d]; }, 16, threads);
+    const size_t neighbours = scanalign::neighboursForNoise(tree, local.data(), order.size());
+    parallelChunks(wanted, threads, [&](size_t lo, size_t hi) {
+        for (size_t i = lo; i < hi; ++i) {
+            const float *p = &local[i * 3];
+            scanalign::LocalPlane plane;
+            if (!scanalign::fitLocalPlane(tree, local.data(), p, neighbours, plane)) { place(i, p[0], p[1], p[2]); continue; }
+            const double *n = plane.normal;
+            place(i, p[0] + n[0] * plane.offset, p[1] + n[1] * plane.offset, p[2] + n[2] * plane.offset);
+            double w[3], length = 0;
+            for (int r = 0; r < 3; ++r) { w[r] = m[r] * n[0] + m[4 + r] * n[1] + m[8 + r] * n[2]; length += w[r] * w[r]; }
+            length = std::sqrt(length);
+            if (length > 0) for (int r = 0; r < 3; ++r) (*normals)[i * 3 + r] = w[r] / length;
+        }
+    });
+}
+
+/// ICP main loop. The caller prepares the reference: prepare is called once after sampling (builds the index; returns
+/// false if there is nothing to index),
+/// closestPoint returns the closest point to a point in the common frame and its squared distance; it is called from
 /// multiple threads concurrently.
 SAStatus icpImpl(const void *data_vertices, size_t data_count, size_t data_stride,
                  const double data_to_common[16], const uint32_t *data_indices, size_t data_index_count,
                  const SAICPParams *in, SAProgress progress, SAIteration iteration_callback, void *context,
                  SAResult *result, const std::function<bool(unsigned)> &prepare,
-                 const std::function<V3(V3, double &, V3 *)> &closestPoint) {
+                 const ClosestPoint &closestPoint) {
     if (!result) return SA_INVALID_INPUT;
     setIdentity(result);
     auto finish = [&](SAStatus s) { result->status = s; return s; };
@@ -910,53 +1091,32 @@ SAStatus icpImpl(const void *data_vertices, size_t data_count, size_t data_strid
         const unsigned threads = in->max_thread_count > 0 ? static_cast<unsigned>(in->max_thread_count)
                                                           : std::max(1u, std::thread::hardware_concurrency());
 
-        // Moving object: sample its surface if it is a mesh, otherwise use its vertices; then randomly subsample to the limit.
+        // Moving object: sample points on its surface.
+        const bool robust = in->method == 1 && in->adjust_scale == 0;
+        const size_t limit = std::max<size_t>(in->sampling_limit, 1000);
         std::vector<double> source; // xyz, common frame
         std::vector<double> sourceNormals; // one-to-one with source; empty when a point cloud has no normals
-        {
+        Sampled sampled = Sampled::mesh;
+        if (data_indices && data_index_count >= 3) {
             std::vector<double> all, allNormals;
-            const double *m = data_to_common;
-            if (data_indices && data_index_count >= 3) {
-                all = sampleMeshSurface(data_vertices, data_count, data_stride, m, data_indices, data_index_count,
-                                        kSampledPointsOnDataMesh, &allNormals);
-                if (callback.isCancelRequested()) return finish(SA_CANCELLED);
-            }
-            if (all.empty()) {
-                // Point cloud, or a mesh without a single valid face: use the vertices directly.
-                all.resize(data_count * 3);
-                const auto *base = static_cast<const unsigned char *>(data_vertices);
-                for (size_t i = 0; i < data_count; ++i) {
-                    float p[3];
-                    std::memcpy(p, base + i * data_stride, sizeof(p));
-                    const double x = p[0], y = p[1], z = p[2];
-                    all[i * 3] = m[0] * x + m[4] * y + m[8] * z + m[12];
-                    all[i * 3 + 1] = m[1] * x + m[5] * y + m[9] * z + m[13];
-                    all[i * 3 + 2] = m[2] * x + m[6] * y + m[10] * z + m[14];
+            all = sampleMeshSurface(data_vertices, data_count, data_stride, data_to_common, data_indices, data_index_count,
+                                    kSampledPointsOnDataMesh, &allNormals);
+            if (callback.isCancelRequested()) return finish(SA_CANCELLED);
+            std::vector<uint32_t> order(all.size() / 3);
+            for (size_t i = 0; i < order.size(); ++i) order[i] = static_cast<uint32_t>(i);
+            selectPoints(order, limit);
+            source.reserve(order.size() * 3);
+            sourceNormals.reserve(order.size() * 3);
+            for (uint32_t i : order)
+                for (int k = 0; k < 3; ++k) {
+                    source.push_back(all[static_cast<size_t>(i) * 3 + k]);
+                    sourceNormals.push_back(allNormals[static_cast<size_t>(i) * 3 + k]);
                 }
-            }
-            const size_t total = all.size() / 3;
-            const size_t limit = std::max<size_t>(in->sampling_limit, 1000);
-            if (total > limit) {
-                // Draw limit points at random without replacement (the first limit steps of Fisher–Yates).
-                std::vector<uint32_t> order(total);
-                for (size_t i = 0; i < total; ++i) order[i] = static_cast<uint32_t>(i);
-                std::mt19937 rng(20240229u);
-                for (size_t i = 0; i < limit; ++i) {
-                    std::uniform_int_distribution<size_t> pick(i, total - 1);
-                    std::swap(order[i], order[pick(rng)]);
-                }
-                source.reserve(limit * 3);
-                for (size_t i = 0; i < limit; ++i)
-                    for (int k = 0; k < 3; ++k) source.push_back(all[static_cast<size_t>(order[i]) * 3 + k]);
-                if (allNormals.size() == all.size()) {
-                    sourceNormals.reserve(limit * 3);
-                    for (size_t i = 0; i < limit; ++i)
-                        for (int k = 0; k < 3; ++k) sourceNormals.push_back(allNormals[static_cast<size_t>(order[i]) * 3 + k]);
-                }
-            } else {
-                if (allNormals.size() == all.size()) sourceNormals.swap(allNormals);
-                source.swap(all);
-            }
+        }
+        if (source.empty()) {
+            // Point cloud, or a mesh without a single valid face: use the vertices.
+            sampled = robust ? Sampled::cloud : Sampled::cloudWithoutNormals;
+            sampleCloud(data_vertices, data_count, data_stride, data_to_common, limit, threads, source, robust ? &sourceNormals : nullptr);
         }
         const size_t count = source.size() / 3;
         if (count < 3) return finish(SA_INVALID_INPUT);
@@ -964,11 +1124,11 @@ SAStatus icpImpl(const void *data_vertices, size_t data_count, size_t data_strid
         // Index of the reference object.
         callback.update(0);
         if (callback.cancelled()) return finish(SA_CANCELLED);
-        if (!prepare(threads)) return finish(SA_NOT_ENOUGH_MEMORY);
+        if (!prepare(threads)) return finish(SA_INVALID_INPUT);
         if (callback.isCancelRequested()) return finish(SA_CANCELLED);
 
-        if (in->method == 1 && in->adjust_scale == 0) {
-            return finish(icpRobust(source, sourceNormals, threads, in, callback, iteration_callback, context, closestPoint, result));
+        if (robust) {
+            return finish(icpRobust(source, sourceNormals, sampled, threads, in, callback, iteration_callback, context, closestPoint, result));
         }
 
         const bool byIterations = in->convergence_type == 1;
@@ -999,7 +1159,7 @@ SAStatus icpImpl(const void *data_vertices, size_t data_count, size_t data_strid
                         const V3 p{m[0] * x + m[4] * y + m[8] * z + m[12], m[1] * x + m[5] * y + m[9] * z + m[13],
                                    m[2] * x + m[6] * y + m[10] * z + m[14]};
                         squareDistances[i] = std::numeric_limits<double>::max();
-                        const V3 q = closestPoint(p, squareDistances[i], nullptr);
+                        const V3 q = closestPoint(p, squareDistances[i], nullptr, nullptr);
                         current[i * 3] = p.x; current[i * 3 + 1] = p.y; current[i * 3 + 2] = p.z;
                         closest[i * 3] = q.x; closest[i * 3 + 1] = q.y; closest[i * 3 + 2] = q.z;
                     }
@@ -1057,7 +1217,7 @@ SAStatus icpImpl(const void *data_vertices, size_t data_count, size_t data_strid
             lastRMS = rms;
             if (stop) break;
 
-            // Rigid (optionally scaled) fit: current positions → closest points.
+            // Rigid (optionally scaled) fit: current positions -> closest points.
             fitFrom.resize(kept.size() * 3);
             fitTo.resize(kept.size() * 3);
             for (size_t k = 0; k < kept.size(); ++k) {
@@ -1093,34 +1253,38 @@ SAStatus icpImpl(const void *data_vertices, size_t data_count, size_t data_strid
 } // namespace
 
 namespace {
-void fillReference(ReferenceIndex &reference, const void *vertices, size_t count, size_t stride, const double *m,
-                   const uint32_t *indices, size_t indexCount, unsigned threads) {
+/// Copies the vertices (transformed by m, unless that is null) and builds the index. Returns false if there is nothing
+/// to index.
+bool fillReference(ReferenceIndex &reference, const void *vertices, size_t count, size_t stride, const double *m,
+                   const uint32_t *indices, size_t indexCount, unsigned threads, bool surface = true) {
     reference.points.resize(count * 3);
     const auto *base = static_cast<const unsigned char *>(vertices);
-    float *out = reference.points.data();
-    parallelChunks(count, threads, [=](size_t lo, size_t hi) {
+    float *points = reference.points.data();
+    std::atomic<bool> allFinite{true};
+    parallelChunks(count, threads, [=, &allFinite](size_t lo, size_t hi) {
+        bool good = true;
         for (size_t i = lo; i < hi; ++i) {
-            float p[3];
+            float p[3], *out = points + i * 3;
             std::memcpy(p, base + i * stride, sizeof(p));
-            if (!m) { out[i * 3] = p[0]; out[i * 3 + 1] = p[1]; out[i * 3 + 2] = p[2]; continue; }
-            const double x = p[0], y = p[1], z = p[2];
-            out[i * 3] = static_cast<float>(m[0] * x + m[4] * y + m[8] * z + m[12]);
-            out[i * 3 + 1] = static_cast<float>(m[1] * x + m[5] * y + m[9] * z + m[13]);
-            out[i * 3 + 2] = static_cast<float>(m[2] * x + m[6] * y + m[10] * z + m[14]);
+            for (int r = 0; r < 3; ++r)
+                out[r] = m ? static_cast<float>(m[r] * p[0] + m[4 + r] * p[1] + m[8 + r] * p[2] + m[12 + r]) : p[r];
+            good = good && isFinite(out);
         }
+        if (!good) allFinite = false;
     });
+    reference.allFinite = allFinite;
     if (indices && indexCount >= 3) {
         reference.indices = indices;
         reference.triangleCount = indexCount / 3;
     }
-    reference.build(threads);
+    return reference.build(threads, surface);
 }
 
-// Inverse of a column-major 4×4 affine matrix (rotation + uniform scale + translation).
+// Inverse of a column-major 4x4 affine matrix (rotation + uniform scale + translation).
 void invertAffine(const double m[16], double out[16]) {
     const double s2 = m[0] * m[0] + m[1] * m[1] + m[2] * m[2];
     for (int c = 0; c < 3; ++c)
-        for (int r = 0; r < 3; ++r) out[c * 4 + r] = m[r * 4 + c] / s2; // (sR)⁻¹ = Rᵀ / s
+        for (int r = 0; r < 3; ++r) out[c * 4 + r] = m[r * 4 + c] / s2; // inverse of s R = R^T / s
     for (int r = 0; r < 3; ++r) out[12 + r] = -(out[r] * m[12] + out[4 + r] * m[13] + out[8 + r] * m[14]);
     out[3] = out[7] = out[11] = 0;
     out[15] = 1;
@@ -1145,14 +1309,13 @@ extern "C" SAStatus sa_icp(const void *data_vertices, size_t data_count, size_t 
     return icpImpl(data_vertices, data_count, data_stride, data_to_common, data_indices, data_index_count, in, progress,
                    iteration_callback, context, result,
                    [&](unsigned threads) {
-                       fillReference(reference, ref_vertices, ref_count, ref_stride, ref_to_common, ref_indices,
-                                     ref_index_count, threads);
-                       return true;
+                       return fillReference(reference, ref_vertices, ref_count, ref_stride, ref_to_common, ref_indices,
+                                            ref_index_count, threads);
                    },
-                   [&](V3 p, double &d2, V3 *normal) {
+                   [&](V3 p, double &d2, V3 *normal, bool *oriented) {
                        // d2 comes in as the search limit (squared distance); it stays unchanged if nothing closer is found.
                        const double limit = d2;
-                       if (normal) *normal = V3{0, 0, 0};
+                       if (oriented) *oriented = !reference.isCloud();
                        return reference.closest(p, d2, limit, nullptr, normal);
                    });
 }
@@ -1163,9 +1326,9 @@ extern "C" SAIndex *sa_index_create(const void *vertices, size_t count, size_t s
     try {
         const unsigned threads = max_thread_count > 0 ? static_cast<unsigned>(max_thread_count)
                                                       : std::max(1u, std::thread::hardware_concurrency());
-        auto *index = new ReferenceIndex;
-        fillReference(*index, vertices, count, stride, nullptr, indices, index_count, threads);
-        return reinterpret_cast<SAIndex *>(index);
+        auto index = std::make_unique<ReferenceIndex>();
+        if (!fillReference(*index, vertices, count, stride, nullptr, indices, index_count, threads)) return nullptr;
+        return reinterpret_cast<SAIndex *>(index.release());
     } catch (...) {
         return nullptr;
     }
@@ -1182,7 +1345,7 @@ extern "C" SAStatus sa_icp_indexed(const void *data_vertices, size_t data_count,
         if (result) { setIdentity(result); result->status = SA_INVALID_INPUT; }
         return SA_INVALID_INPUT;
     }
-    // For each reference object: common coordinates → its own storage coordinates (the index is built in storage
+    // For each reference object: common coordinates -> its own storage coordinates (the index is built in storage
     // coordinates), plus the squared scale factor.
     struct Ref { const ReferenceIndex *index; double toLocal[16]; const double *toCommon; double scale2; };
     std::vector<Ref> refs(reference_count);
@@ -1196,7 +1359,7 @@ extern "C" SAStatus sa_icp_indexed(const void *data_vertices, size_t data_count,
     }
     return icpImpl(data_vertices, data_count, data_stride, data_to_common, data_indices, data_index_count, in, progress,
                    iteration_callback, context, result, [](unsigned) { return true; },
-                   [&](V3 p, double &d2, V3 *normal) {
+                   [&](V3 p, double &d2, V3 *normal, bool *oriented) {
                        if (normal) *normal = V3{0, 0, 0};
                        // Take the closest over all reference objects; the best distance so far is the search limit for the rest.
                        V3 best = p;
@@ -1210,8 +1373,9 @@ extern "C" SAStatus sa_icp_indexed(const void *data_vertices, size_t data_count,
                            if (localD < limit) {
                                bestD = localD * ref.scale2;
                                best = apply(ref.toCommon, q);
+                               if (oriented) *oriented = !ref.index->isCloud();
                                if (normal) {
-                                   // Normals are only rotated (the matrix is rotation × uniform scale; normalize afterwards).
+                                   // Normals are only rotated (the matrix is rotation x uniform scale; normalize afterwards).
                                    const double *m = ref.toCommon;
                                    const V3 n{m[0] * localNormal.x + m[4] * localNormal.y + m[8] * localNormal.z,
                                               m[1] * localNormal.x + m[5] * localNormal.y + m[9] * localNormal.z,
@@ -1231,21 +1395,30 @@ extern "C" SAStatus sa_align_point_pairs(const double *data_points, const double
     if (!result) return SA_INVALID_INPUT;
     setIdentity(result);
     auto finish = [&](SAStatus s) { result->status = s; return s; };
-    if (!data_points || !ref_points || pair_count < 3) return finish(SA_INVALID_INPUT);
+    if (!data_points || !ref_points) return finish(SA_INVALID_INPUT);
     try {
-        Fit fit;
-        if (!fitRigid(data_points, ref_points, pair_count, fixed_scale != 0, fit)) return finish(SA_FAILED);
-        store(fit, result);
-        double sum = 0;
+        std::vector<double> from, to;
         for (size_t i = 0; i < pair_count; ++i) {
             const double *p = data_points + i * 3, *q = ref_points + i * 3;
+            if (!isFinite(p) || !isFinite(q)) continue;
+            from.insert(from.end(), p, p + 3);
+            to.insert(to.end(), q, q + 3);
+        }
+        const size_t count = from.size() / 3;
+        if (count < 3) return finish(SA_INVALID_INPUT);
+        Fit fit;
+        if (!fitRigid(from.data(), to.data(), count, fixed_scale != 0, fit)) return finish(SA_FAILED);
+        store(fit, result);
+        double sum = 0;
+        for (size_t i = 0; i < count; ++i) {
+            const double *p = &from[i * 3], *q = &to[i * 3];
             for (int r = 0; r < 3; ++r) {
                 const double d = fit.s * (fit.R[r][0] * p[0] + fit.R[r][1] * p[1] + fit.R[r][2] * p[2]) + fit.T[r] - q[r];
                 sum += d * d;
             }
         }
-        result->rms = std::sqrt(sum / pair_count);
-        result->point_count = static_cast<uint32_t>(pair_count);
+        result->rms = std::sqrt(sum / count);
+        result->point_count = static_cast<uint32_t>(count);
         return finish(SA_OK);
     } catch (const std::bad_alloc &) {
         return finish(SA_NOT_ENOUGH_MEMORY);
@@ -1271,30 +1444,11 @@ extern "C" SAStatus sa_distances(const void *compared_vertices, size_t compared_
         Progress callback(progress, context);
         const unsigned threads = max_thread_count > 0 ? static_cast<unsigned>(max_thread_count)
                                                       : std::max(1u, std::thread::hardware_concurrency());
-        ReferenceIndex reference;
-        reference.points.resize(ref_count * 3);
-        {
-            const auto *base = static_cast<const unsigned char *>(ref_vertices);
-            const double *m = ref_to_common;
-            float *out = reference.points.data();
-            parallelChunks(ref_count, threads, [=](size_t lo, size_t hi) {
-                for (size_t i = lo; i < hi; ++i) {
-                    float p[3];
-                    std::memcpy(p, base + i * ref_stride, sizeof(p));
-                    const double x = p[0], y = p[1], z = p[2];
-                    out[i * 3] = static_cast<float>(m[0] * x + m[4] * y + m[8] * z + m[12]);
-                    out[i * 3 + 1] = static_cast<float>(m[1] * x + m[5] * y + m[9] * z + m[13]);
-                    out[i * 3 + 2] = static_cast<float>(m[2] * x + m[6] * y + m[10] * z + m[14]);
-                }
-            });
-        }
-        if (ref_indices && ref_index_count >= 3) {
-            reference.indices = ref_indices;
-            reference.triangleCount = ref_index_count / 3;
-        }
         callback.update(0);
         if (callback.cancelled()) return SA_CANCELLED;
-        reference.build(threads);
+        ReferenceIndex reference;
+        if (!fillReference(reference, ref_vertices, ref_count, ref_stride, ref_to_common, ref_indices, ref_index_count, threads, false))
+            return SA_INVALID_INPUT;
         if (callback.isCancelRequested()) return SA_CANCELLED;
 
         const bool isMesh = !reference.triangles.empty();
@@ -1315,6 +1469,7 @@ extern "C" SAStatus sa_distances(const void *compared_vertices, size_t compared_
                     for (size_t i = lo; i < hi; ++i) {
                         float v[3];
                         std::memcpy(v, base + i * compared_stride, sizeof(v));
+                        if (!isFinite(v)) { out_distances[i] = std::numeric_limits<float>::quiet_NaN(); continue; }
                         const double x = v[0], y = v[1], z = v[2];
                         const V3 p{m[0] * x + m[4] * y + m[8] * z + m[12], m[1] * x + m[5] * y + m[9] * z + m[13],
                                    m[2] * x + m[6] * y + m[10] * z + m[14]};
@@ -1368,42 +1523,7 @@ inline V3 mCross(V3 a, V3 b) { return {a.y * b.z - a.z * b.y, a.z * b.x - a.x * 
 inline double mLength(V3 a) { return std::sqrt(dot(a, a)); }
 inline V3 mUnit(V3 a) { const double l = mLength(a); return l > 0 ? mul(a, 1 / l) : V3{0, 0, 0}; }
 
-// Eigendecomposition of a real symmetric matrix (cyclic Jacobi rotations). a is overwritten; eigenvalues go to w,
-// the corresponding unit eigenvectors are the columns of v.
-template <int N> void symmetricEigen(double a[N][N], double w[N], double v[N][N]) {
-    for (int i = 0; i < N; ++i) for (int j = 0; j < N; ++j) v[i][j] = i == j ? 1 : 0;
-    for (int sweep = 0; sweep < 64; ++sweep) {
-        double off = 0, diag = 0;
-        for (int i = 0; i < N; ++i) {
-            diag += a[i][i] * a[i][i];
-            for (int j = i + 1; j < N; ++j) off += a[i][j] * a[i][j];
-        }
-        if (!(off > 1e-28 * (diag + off))) break;
-        for (int p = 0; p < N - 1; ++p)
-            for (int q = p + 1; q < N; ++q) {
-                if (a[p][q] == 0) continue;
-                const double theta = (a[q][q] - a[p][p]) / (2 * a[p][q]);
-                const double t = (theta >= 0 ? 1.0 : -1.0) / (std::abs(theta) + std::sqrt(theta * theta + 1));
-                const double c = 1 / std::sqrt(t * t + 1), sn = t * c;
-                for (int k = 0; k < N; ++k) {
-                    const double akp = a[k][p], akq = a[k][q];
-                    a[k][p] = c * akp - sn * akq;
-                    a[k][q] = sn * akp + c * akq;
-                }
-                for (int k = 0; k < N; ++k) {
-                    const double apk = a[p][k], aqk = a[q][k];
-                    a[p][k] = c * apk - sn * aqk;
-                    a[q][k] = sn * apk + c * aqk;
-                }
-                for (int k = 0; k < N; ++k) {
-                    const double vkp = v[k][p], vkq = v[k][q];
-                    v[k][p] = c * vkp - sn * vkq;
-                    v[k][q] = sn * vkp + c * vkq;
-                }
-            }
-    }
-    for (int i = 0; i < N; ++i) w[i] = a[i][i];
-}
+using scanalign::symmetricEigen;
 
 // Plane fit to a set of points (given as accumulators: count, coordinate sum, second moments). Returns the normal;
 // planarity gives the middle eigenvalue (how spread out the points are).
@@ -1436,8 +1556,9 @@ struct MateReferences {
     std::vector<Ref> refs;
 
     /// d2 passes in the search limit (squared distance) and returns the closest squared distance; returns false if
-    /// nothing is closer than the limit.
-    bool closest(V3 p, double &d2, V3 &q, V3 *normal) const {
+    /// nothing is closer than the limit. oriented: whether the normal points to the outside, or to either side (point
+    /// clouds).
+    bool closest(V3 p, double &d2, V3 &q, V3 *normal, bool *oriented = nullptr) const {
         bool found = false;
         double bestD = d2;
         for (const Ref &ref : refs) {
@@ -1450,6 +1571,7 @@ struct MateReferences {
             found = true;
             bestD = localD * ref.scale2;
             q = apply(ref.toCommon, hit);
+            if (oriented) *oriented = !ref.index->isCloud();
             if (normal) {
                 const double *m = ref.toCommon;
                 *normal = mUnit(V3{m[0] * localNormal.x + m[4] * localNormal.y + m[8] * localNormal.z,
@@ -1503,13 +1625,19 @@ extern "C" SASeam *sa_seam_create(const void *vertices, size_t count, size_t str
             return V3{p[0], p[1], p[2]};
         };
         const size_t faces = index_count / 3;
-        // 1. Find the boundary vertices. Each half-edge u→v XORs each endpoint with the other's index: interior edges
+        bool allFinite = true;
+        for (size_t i = 0; i < count && allFinite; ++i) allFinite = isFinite(point(static_cast<uint32_t>(i)));
+        auto usable = [&](const uint32_t *f) {
+            if (f[0] >= count || f[1] >= count || f[2] >= count || f[0] == f[1] || f[1] == f[2] || f[0] == f[2]) return false;
+            return allFinite || (isFinite(point(f[0])) && isFinite(point(f[1])) && isFinite(point(f[2])));
+        };
+        // 1. Find the boundary vertices. Each half-edge u -> v XORs each endpoint with the other's index: interior edges
         //    appear twice and cancel out;
         //    edges belonging to only one face leave a trace. This avoids sorting all edges.
         std::vector<uint32_t> mark(count, 0);
         for (size_t t = 0; t < faces; ++t) {
             const uint32_t *f = indices + t * 3;
-            if (f[0] >= count || f[1] >= count || f[2] >= count || f[0] == f[1] || f[1] == f[2] || f[0] == f[2]) continue;
+            if (!usable(f)) continue;
             for (int k = 0; k < 3; ++k) {
                 const uint32_t u = f[k], v = f[(k + 1) % 3];
                 mark[u] ^= v + 1;
@@ -1522,7 +1650,7 @@ extern "C" SASeam *sa_seam_create(const void *vertices, size_t count, size_t str
         std::vector<HalfEdge> candidates;
         for (size_t t = 0; t < faces; ++t) {
             const uint32_t *f = indices + t * 3;
-            if (f[0] >= count || f[1] >= count || f[2] >= count || f[0] == f[1] || f[1] == f[2] || f[0] == f[2]) continue;
+            if (!usable(f)) continue;
             for (int k = 0; k < 3; ++k) {
                 const uint32_t u = f[k], v = f[(k + 1) % 3];
                 if (mark[u] && mark[v]) candidates.push_back({u, v, static_cast<uint32_t>(t)});
@@ -1651,7 +1779,7 @@ extern "C" SASeam *sa_seam_create(const void *vertices, size_t count, size_t str
         std::vector<float> vertexNormals(count * 3, 0.0f);
         for (size_t t = 0; t < faces; ++t) {
             const uint32_t *f = indices + t * 3;
-            if (f[0] >= count || f[1] >= count || f[2] >= count) continue;
+            if (!usable(f)) continue;
             if (!isNear[f[0]] && !isNear[f[1]] && !isNear[f[2]]) continue;
             const V3 a = point(f[0]);
             const V3 normal = mCross(sub(point(f[1]), a), sub(point(f[2]), a));
@@ -1778,7 +1906,7 @@ extern "C" SAStatus sa_mate(const SASeam *seam_handle, const double seam_to_comm
         struct Match {
             V3 q, m;          // closest point on the reference surface and the normal there
             double r = 0;     // signed gap
-            V3 e;             // tilt deviation (T × m)
+            V3 e;             // tilt deviation (T x m)
             bool ok = false, tilt = false;
             double wg = 0, wa = 0;
         };
@@ -1797,18 +1925,22 @@ extern "C" SAStatus sa_mate(const SASeam *seam_handle, const double seam_to_comm
                     Match &mt = matches[k];
                     double d2 = g2;
                     V3 q{0, 0, 0}, face{0, 0, 0};
-                    if (!refs.closest(P[i], d2, q, &face)) continue;
+                    bool oriented = true;
+                    if (!refs.closest(P[i], d2, q, &face, &oriented)) continue;
                     const V3 axis = dot(face, face) > 0 ? face : N[i];
                     const V3 helper = std::abs(axis.x) < 0.8 ? V3{1, 0, 0} : V3{0, 1, 0};
                     const V3 u = mUnit(mCross(axis, helper)), v = mCross(axis, u);
                     double count = 1, sum[3] = {0, 0, 0}, second[6] = {0, 0, 0, 0, 0, 0};
                     for (int a = 0; a < 6; ++a) {
-                        const double angle = a * (M_PI / 3);
+                        const double angle = a * (kPi / 3);
                         const V3 probe = add(q, add(mul(u, band * std::cos(angle)), mul(v, band * std::sin(angle))));
                         double pd2 = ring2;
                         V3 hit{0, 0, 0}, hitNormal{0, 0, 0};
-                        if (!refs.closest(probe, pd2, hit, &hitNormal)) continue;
-                        if (dot(face, face) > 0 && dot(hitNormal, face) < 0.5) continue; // went around an edge, or hit the other side of a thin wall
+                        bool hitOriented = true;
+                        if (!refs.closest(probe, pd2, hit, &hitNormal, &hitOriented)) continue;
+                        const double agreement = dot(hitNormal, face);
+                        // Went around an edge, or hit the other side of a thin wall.
+                        if (dot(face, face) > 0 && (oriented && hitOriented ? agreement : std::abs(agreement)) < 0.5) continue;
                         const V3 d = sub(hit, q);
                         count += 1;
                         sum[0] += d.x; sum[1] += d.y; sum[2] += d.z;
@@ -1822,6 +1954,8 @@ extern "C" SAStatus sa_mate(const SASeam *seam_handle, const double seam_to_comm
                     // surface is just an edge).
                     if (count >= 4 && fitPlane(count, sum, second, fitted, spread) && spread > 0.02 * band * band)
                         normal = dot(fitted, axis) < 0 ? mul(fitted, -1) : fitted;
+                    // A point cloud does not know its outside: count the gap from the side the boundary point is on.
+                    if (!oriented && dot(normal, sub(P[i], q)) < 0) normal = mul(normal, -1);
                     mt.q = q;
                     mt.m = normal;
                     mt.r = dot(normal, sub(P[i], q));
@@ -1911,7 +2045,7 @@ extern "C" SAStatus sa_mate(const SASeam *seam_handle, const double seam_to_comm
                 if (matches[k].wg > 0) { pivot = add(pivot, mul(P[active[k]], matches[k].wg)); weightSum += matches[k].wg; }
             pivot = mul(pivot, 1 / weightSum);
 
-            // Unknowns x = (ρ·ω, t): small rotation about pivot (converted to length) and translation.
+            // Unknowns x = (rho omega, t): small rotation about pivot (converted to length) and translation.
             double H[6][6] = {}, g[6] = {};
             auto addRow = [&](const double J[6], double residual, double w) {
                 for (int a = 0; a < 6; ++a) {
@@ -2059,7 +2193,8 @@ extern "C" SAStatus sa_mate(const SASeam *seam_handle, const double seam_to_comm
             const V3 inner = add(P[i], mul(C[i], band));
             double d2 = band * band;
             V3 q{0, 0, 0}, face{0, 0, 0};
-            if (refs.closest(inner, d2, q, &face) && dot(face, face) > 0) {
+            bool oriented = true;
+            if (refs.closest(inner, d2, q, &face, &oriented) && oriented && dot(face, face) > 0) {
                 const V3 offset = sub(inner, q);
                 const double depth = dot(face, offset);
                 const double sideways = mLength(sub(offset, mul(face, depth)));
@@ -2072,7 +2207,7 @@ extern "C" SAStatus sa_mate(const SASeam *seam_handle, const double seam_to_comm
         result->engaged_length = engaged * spacing;
         result->gap_rms = std::sqrt(sumSquares / engaged);
         result->gap_max = worst;
-        result->tilt_mean = tilted ? tiltSum / tilted * 180 / M_PI : 0;
+        result->tilt_mean = tilted ? tiltSum / tilted * 180 / kPi : 0;
         result->penetration = static_cast<double>(piercing) / engaged;
         result->constrained_dof = dof;
         result->capture_distance = gate;
@@ -2119,12 +2254,14 @@ extern "C" SAStatus sa_stability(const void *data_vertices, size_t data_count, s
             for (size_t i = lo; i < hi; ++i) {
                 float f[3];
                 std::memcpy(f, bytes + (i * step) * data_stride, sizeof f);
+                if (!isFinite(f)) continue;
                 P[i] = apply(data_to_common, V3{f[0], f[1], f[2]});
                 double d2 = max_distance * max_distance;
                 V3 q{0, 0, 0}, normal{0, 0, 0};
                 if (!refs.closest(P[i], d2, q, &normal)) continue;
                 if (!(mLength(normal) > 0.5)) {
-                    // A point-cloud reference has no face normals: use the connecting direction instead (point-to-point constraint).
+                    // Points of a cloud that do not lie on a surface: use the connecting direction instead (point-to-point
+                    // constraint).
                     normal = mUnit(sub(P[i], q));
                     if (!(mLength(normal) > 0.5)) continue;
                 }
@@ -2191,7 +2328,7 @@ inline double rayBox(const ReferenceIndex::Node &n, const double o[3], const dou
     return t0;
 }
 
-/// Closest ray–triangle intersection (t in (tmin, tmax)); negative if none.
+/// Closest ray-triangle intersection (t in (tmin, tmax)); negative if none.
 double rayCast(const ReferenceIndex &index, V3 origin, V3 dir, double tmin, double tmax) {
     if (index.triangles.empty() || index.nodes.empty()) return -1;
     const double o[3] = {origin.x, origin.y, origin.z};
@@ -2250,7 +2387,7 @@ extern "C" SAStatus sa_thickness(const SAIndex *index_handle, const void *vertic
                 std::memcpy(f, bytes + i * stride, sizeof f);
                 const auto *nb = reinterpret_cast<const int8_t *>(bytes + i * stride + normal_offset);
                 const V3 n = mUnit(V3{static_cast<double>(nb[0]), static_cast<double>(nb[1]), static_cast<double>(nb[2])});
-                if (!(mLength(n) > 0.5)) { out[i] = std::numeric_limits<float>::quiet_NaN(); continue; }
+                if (!isFinite(f) || !(mLength(n) > 0.5)) { out[i] = std::numeric_limits<float>::quiet_NaN(); continue; }
                 const V3 dir = mul(n, -1);
                 const double t = rayCast(index, V3{f[0], f[1], f[2]}, dir, skip, max_thickness);
                 out[i] = t > 0 ? static_cast<float>(t) : std::numeric_limits<float>::quiet_NaN();

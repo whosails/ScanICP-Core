@@ -18,7 +18,15 @@
 //   4. Constraints whose residual after the solve stays far above the median are dropped and the solve is repeated.
 // Rounds repeat until the poses change by less than a quarter of the pairwise RMS.
 
+#if defined(_MSC_VER) && !defined(_CRT_SECURE_NO_WARNINGS)
+#define _CRT_SECURE_NO_WARNINGS // Visual Studio can treat std::getenv as an error
+#endif
+
 #include "scanalign.h"
+
+#include "kdtree.h"
+#include "local_planes.h"
+#include "points.h"
 
 #include <algorithm>
 #include <array>
@@ -31,10 +39,12 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <numeric>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -47,6 +57,7 @@ inline V3 operator-(V3 a, V3 b) { return {a.x - b.x, a.y - b.y, a.z - b.z}; }
 inline V3 operator*(V3 a, double s) { return {a.x * s, a.y * s, a.z * s}; }
 inline double dot(V3 a, V3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
 inline double length(V3 a) { return std::sqrt(dot(a, a)); }
+inline bool isFinite(V3 p) { return std::isfinite(p.x) && std::isfinite(p.y) && std::isfinite(p.z); }
 inline V3 vmin(V3 a, V3 b) { return {std::min(a.x, b.x), std::min(a.y, b.y), std::min(a.z, b.z)}; }
 inline V3 vmax(V3 a, V3 b) { return {std::max(a.x, b.x), std::max(a.y, b.y), std::max(a.z, b.z)}; }
 
@@ -160,13 +171,28 @@ double volume(const Box &b) {
 // case only 24 of 65 box pairs really overlap), and those are the most expensive ICP runs. Each object's sampled
 // vertices go into coarse cells keyed by position and by which of the six axis directions the normal points to; the
 // share of the smaller object's cells that the other object also has (within one cell) estimates the overlap. Cells
-// are larger than the misalignment, so a few centimetres off still counts.
+// are larger than the misalignment, so a few centimetres off still counts. The normals of point clouds are estimated
+// and may point to either side, so there it is one of three axes.
 // ---------------------------------------------------------------------------------------------
 
 struct Samples {
     std::vector<V3> points;  // storage coordinates
-    std::vector<V3> normals; // storage coordinates, zero for point clouds
+    std::vector<V3> normals; // storage coordinates, zero where there is none
+    bool oriented = true;    // false for point clouds: the normals may point to either side
+
+    void leaveOutInvalid() {
+        size_t kept = 0;
+        for (size_t i = 0; i < points.size(); ++i) {
+            if (!isFinite(points[i])) continue;
+            points[kept] = points[i];
+            normals[kept++] = normals[i];
+        }
+        points.resize(kept);
+        normals.resize(kept);
+    }
 };
+
+bool isMesh(const SAGlobalObject &o) { return o.indices && o.index_count >= 3; }
 
 Samples sampleObject(const SAGlobalObject &o, size_t maxSamples = 40000) {
     Samples s;
@@ -183,7 +209,7 @@ Samples sampleObject(const SAGlobalObject &o, size_t maxSamples = 40000) {
         return V3{p[0], p[1], p[2]};
     };
     for (size_t k = 0; k < n; ++k) s.points[k] = vertex(k * step);
-    if (o.indices && o.index_count >= 3) {
+    if (isMesh(o)) {
         // Area-weighted normals, accumulated only at the sampled vertices.
         for (size_t t = 0; t + 2 < o.index_count; t += 3) {
             const uint32_t ia = o.indices[t], ib = o.indices[t + 1], ic = o.indices[t + 2];
@@ -192,53 +218,76 @@ Samples sampleObject(const SAGlobalObject &o, size_t maxSamples = 40000) {
             const V3 a = vertex(ia), b = vertex(ib), c = vertex(ic);
             const V3 u = b - a, v = c - a;
             const V3 w{u.y * v.z - u.z * v.y, u.z * v.x - u.x * v.z, u.x * v.y - u.y * v.x};
+            if (!isFinite(w)) continue;
             for (uint32_t i : {ia, ib, ic})
                 if (i % step == 0) s.normals[i / step] = s.normals[i / step] + w;
+        }
+        s.leaveOutInvalid();
+    } else {
+        s.oriented = false;
+        s.leaveOutInvalid();
+        const size_t valid = s.points.size();
+        std::vector<float> points(valid * 3);
+        for (size_t k = 0; k < valid; ++k) {
+            points[k * 3] = float(s.points[k].x); points[k * 3 + 1] = float(s.points[k].y); points[k * 3 + 2] = float(s.points[k].z);
+        }
+        const scanalign::KDTree3<float> tree(valid, [&](size_t i, size_t d) { return points[i * 3 + d]; }, 16);
+        const size_t neighbours = scanalign::neighboursForNoise(tree, points.data(), valid);
+        for (size_t k = 0; k < valid; ++k) {
+            scanalign::LocalPlane plane;
+            if (scanalign::fitLocalPlane(tree, points.data(), &points[k * 3], neighbours, plane))
+                s.normals[k] = {plane.normal[0], plane.normal[1], plane.normal[2]};
         }
     }
     return s;
 }
 
-inline int64_t cellKey(int64_t x, int64_t y, int64_t z, int64_t bucket) {
-    // 20 bits per coordinate (+/- 524,288 cells), 3 bits for the normal direction.
-    return ((x & 0xFFFFF) << 43) | ((y & 0xFFFFF) << 23) | ((z & 0xFFFFF) << 3) | bucket;
-}
-inline int64_t signExtend20(int64_t v) { return v >= 0x80000 ? v - 0x100000 : v; }
+/// Normal directions: 0 ... 5 = +x, -x, +y, -y, +z, -z; 6 ... 8 = along x, y or z, to either side; 9 = unknown.
+/// kSameDirection lists which of them agree with each (-1: end of the list).
+const int kSameDirection[10][3] = {{0, 6, -1}, {1, 6, -1}, {2, 7, -1}, {3, 7, -1}, {4, 8, -1},
+                                   {5, 8, -1}, {6, 0, 1},  {7, 2, 3},  {8, 4, 5},  {9, -1, -1}};
 
-std::unordered_set<int64_t> cells(const Samples &s, const M4 &pose, double cell) {
-    std::unordered_set<int64_t> keys;
+inline uint64_t cellKey(int64_t x, int64_t y, int64_t z, int direction) {
+    // 20 bits per coordinate (+/- 524,288 cells), 4 bits for the normal direction.
+    return ((uint64_t(x) & 0xFFFFF) << 44) | ((uint64_t(y) & 0xFFFFF) << 24) | ((uint64_t(z) & 0xFFFFF) << 4) | uint64_t(direction);
+}
+inline int64_t signExtend20(uint64_t v) { return v >= 0x80000 ? int64_t(v) - 0x100000 : int64_t(v); }
+
+std::unordered_set<uint64_t> cells(const Samples &s, const M4 &pose, double cell) {
+    std::unordered_set<uint64_t> keys;
     keys.reserve(s.points.size() / 4 + 16);
     for (size_t i = 0; i < s.points.size(); ++i) {
         const V3 w = transformPoint(pose, s.points[i]);
-        int64_t bucket = 6; // point cloud / no normal
+        int direction = 9;
         const V3 n = rotate(pose, s.normals[i]);
         if (dot(n, n) > 0) {
             const double ax = std::fabs(n.x), ay = std::fabs(n.y), az = std::fabs(n.z);
-            if (ax >= ay && ax >= az) bucket = n.x >= 0 ? 0 : 1;
-            else if (ay >= az) bucket = n.y >= 0 ? 2 : 3;
-            else bucket = n.z >= 0 ? 4 : 5;
+            const int axis = ax >= ay && ax >= az ? 0 : ay >= az ? 1 : 2;
+            direction = s.oriented ? 2 * axis + ((axis == 0 ? n.x : axis == 1 ? n.y : n.z) >= 0 ? 0 : 1) : 6 + axis;
         }
         keys.insert(cellKey(int64_t(std::floor(w.x / cell)), int64_t(std::floor(w.y / cell)),
-                            int64_t(std::floor(w.z / cell)), bucket));
+                            int64_t(std::floor(w.z / cell)), direction));
     }
     return keys;
 }
 
 /// Share of the smaller set's cells that have a cell of the same direction in the other set within one cell.
-double overlapRatio(const std::unordered_set<int64_t> &a, const std::unordered_set<int64_t> &b) {
+double overlapRatio(const std::unordered_set<uint64_t> &a, const std::unordered_set<uint64_t> &b) {
     const auto &small = a.size() <= b.size() ? a : b;
     const auto &large = a.size() <= b.size() ? b : a;
     if (small.empty()) return 0;
     size_t hit = 0;
-    for (int64_t k : small) {
-        const int64_t bucket = k & 7;
-        const int64_t z = signExtend20((k >> 3) & 0xFFFFF), y = signExtend20((k >> 23) & 0xFFFFF),
-                      x = signExtend20((k >> 43) & 0xFFFFF);
+    for (uint64_t k : small) {
+        const int64_t z = signExtend20((k >> 4) & 0xFFFFF), y = signExtend20((k >> 24) & 0xFFFFF),
+                      x = signExtend20((k >> 44) & 0xFFFFF);
         bool found = false;
-        for (int dx = -1; dx <= 1 && !found; ++dx)
-            for (int dy = -1; dy <= 1 && !found; ++dy)
-                for (int dz = -1; dz <= 1 && !found; ++dz)
-                    found = large.count(cellKey(x + dx, y + dy, z + dz, bucket)) != 0;
+        for (int direction : kSameDirection[k & 15]) {
+            if (direction < 0) break;
+            for (int dx = -1; dx <= 1 && !found; ++dx)
+                for (int dy = -1; dy <= 1 && !found; ++dy)
+                    for (int dz = -1; dz <= 1 && !found; ++dz)
+                        found = large.count(cellKey(x + dx, y + dy, z + dz, direction)) != 0;
+        }
         hit += found;
     }
     return double(hit) / double(small.size());
@@ -518,14 +567,17 @@ extern "C" SAStatus sa_global_align(const SAGlobalObject *objects, size_t count,
             std::copy(objects[k].to_common, objects[k].to_common + 16, poses[k].begin());
             fixed[k] = objects[k].fixed != 0;
             anyFixed |= fixed[k] != 0;
-            primitives[k] = objects[k].indices && objects[k].index_count >= 3 ? double(objects[k].index_count / 3)
-                                                                                : double(objects[k].vertex_count);
+            primitives[k] = isMesh(objects[k]) ? double(objects[k].index_count / 3) : double(objects[k].vertex_count);
             const auto *base = static_cast<const unsigned char *>(objects[k].vertices);
+            size_t valid = 0;
             for (size_t i = 0; i < objects[k].vertex_count; ++i) {
                 float p[3];
                 std::memcpy(p, base + i * objects[k].stride, sizeof p);
+                if (!scanalign::isFinite(p)) continue;
                 localBoxes[k].add({p[0], p[1], p[2]});
+                ++valid;
             }
+            if (valid < 3) return finish(SA_INVALID_INPUT);
         }
         if (!anyFixed) fixed[std::max_element(primitives.begin(), primitives.end()) - primitives.begin()] = 1;
         const std::vector<M4> start = poses;
@@ -579,7 +631,7 @@ extern "C" SAStatus sa_global_align(const SAGlobalObject *objects, size_t count,
             std::vector<double> diagonals(n);
             for (size_t k = 0; k < n; ++k) diagonals[k] = boxes[k].diagonal();
             const double cell = std::max(median(diagonals) * 0.02, 1e-9);
-            std::vector<std::unordered_set<int64_t>> cellSets(n);
+            std::vector<std::unordered_set<uint64_t>> cellSets(n);
             {
                 std::atomic<size_t> next{0};
                 std::vector<std::thread> pool;
@@ -620,13 +672,15 @@ extern "C" SAStatus sa_global_align(const SAGlobalObject *objects, size_t count,
             }
             if (report(roundStart + roundSpan * 0.05f)) return finish(SA_CANCELLED);
 
-            // 2. Pairwise ICP. The object with fewer triangles moves onto the other.
+            // 2. Pairwise ICP. The object with fewer triangles (points, for clouds) moves onto the other; a cloud always
+            // moves onto a mesh, whose surface is known better.
             icp.initial_gate = previousMedian > 0 ? 10 * previousMedian : 0;
             std::vector<int> refOf(pairs.size()), movOf(pairs.size());
             std::vector<char> neededIndex(n, 0);
             for (size_t k = 0; k < pairs.size(); ++k) {
                 const int a = pairs[k].a, b = pairs[k].b;
-                refOf[k] = primitives[a] >= primitives[b] ? a : b;
+                refOf[k] = isMesh(objects[a]) != isMesh(objects[b]) ? (isMesh(objects[a]) ? a : b)
+                           : primitives[a] >= primitives[b] ? a : b;
                 movOf[k] = refOf[k] == a ? b : a;
                 if (!indexes[refOf[k]]) neededIndex[refOf[k]] = 1;
             }
