@@ -1,6 +1,6 @@
 # ScanICP Core
 
-Registration and comparison of 3D scans: robust point-to-plane ICP, global alignment of many overlapping scans, automatic coarse alignment (no initial guess), point-pair alignment and per-point deviation. Plain C++17 with a C API, no dependencies beyond the standard library.
+Registration and comparison of 3D scans, as meshes or point clouds: robust point-to-plane ICP, global alignment of many overlapping scans, automatic coarse alignment (no initial guess), point-pair alignment and per-point deviation. Plain C++17 with a C API, no dependencies beyond the standard library.
 
 ScanICP Core is the alignment core of ScanView, a 3D scan viewing and inspection application, released on its own under the [Mozilla Public License 2.0](LICENSE) so that others can use it and improve it. Inside ScanView it is called ScanAlign, which is why the header is `scanalign.h` and every function starts with `sa_`.
 
@@ -8,8 +8,8 @@ ScanICP Core is the alignment core of ScanView, a 3D scan viewing and inspection
 
 | Function | Purpose |
 |---|---|
-| `sa_icp`, `sa_icp_indexed` | Fine alignment. Robust point-to-plane ICP (default) or classic trimmed ICP. Mesh or point-cloud reference; the indexed variant aligns against several pre-indexed references at once. |
-| `sa_global_align` | Global alignment of many overlapping scans at once: finds the pairs that really overlap, aligns every pair with robust ICP in parallel, and solves all poses together as a pose graph. |
+| `sa_icp`, `sa_icp_indexed` | Fine alignment. Robust point-to-plane ICP (default) or classic trimmed ICP. Meshes and [point clouds](#point-clouds) on either side; the indexed variant aligns against several pre-indexed references at once. |
+| `sa_global_align` | Global alignment of many overlapping scans at once, meshes and point clouds in any mix: finds the pairs that really overlap, aligns every pair with robust ICP in parallel, and solves all poses together as a pose graph. |
 | `sa_coarse_align` | Automatic coarse alignment without an initial pose: voxel downsampling, FPFH features, RANSAC, candidate refinement and scoring. |
 | `sa_align_point_pairs` | Alignment from three or more picked point pairs (Horn's closed form), optionally with uniform scale. |
 | `sa_distances` | Per-point distance from one surface to another (signed for meshes), for deviation maps. |
@@ -17,13 +17,13 @@ ScanICP Core is the alignment core of ScanView, a 3D scan viewing and inspection
 | `sa_thickness` | Wall thickness by casting a ray inward from each vertex. |
 | `sa_stability` | How well the overlapping surface constrains each of the six degrees of freedom at the current pose. |
 
-All functions can run on background threads, report progress and can be cancelled.
+All functions can run on background threads; the long-running ones report progress and can be cancelled. Vertices with NaN or infinite coordinates, which many scanners write where they measured nothing, are left out everywhere.
 
 ## The robust point-to-plane ICP
 
 Each iteration:
 
-1. **Closest points with normals.** Every sample point looks up the closest point on the reference surface (triangle BVH for meshes, k-d tree for point clouds) and that triangle's normal.
+1. **Closest points with normals.** Every sample point looks up the closest point on the reference surface (triangle BVH for meshes, k-d tree for point clouds) and the normal there: that of the triangle, or for a point cloud that of the [surface estimated from its neighbours](#point-clouds).
 2. **Reject pairs that should not match.**
    - If the offset to the closest point is not along the face normal, the closest point lies on the reference's boundary: the sample is outside the reference and is dropped.
    - Pairs whose normals differ by more than 60° are dropped, so the two sides of a thin panel, or a skin and the structure behind it, never pair up.
@@ -59,12 +59,47 @@ On synthetic cases with known ground truth, cut from the [Artec 3D Transmission 
 | Coarse alignment from a random orientation, then ICP | 0.0011°, 0.008 mm |
 | Coarse + ICP, each of 12 pieces against the full model | at most 0.0013°, 0.007 mm |
 
+How far off the start may be depends on the shape. On the pieces above, all 12 runs from 10° / 20 mm away ended in the right place, each with a different random choice of sample points. On the smooth, rounded body that the [tests](#tests) generate, all 72 runs from up to 7° / 8 mm away did, and 22 of 24 from 9° / 11 mm; the other two stopped short, 8 and 15 mm off. If the start may be further off than that, use `sa_coarse_align` first.
+
+### Point clouds
+
+A point cloud has no faces, and the distance to its closest *point* is a poor measure: it depends on where the points happen to lie, so point-to-point ICP stops up to a few point spacings away from the right pose. The robust ICP therefore works with the surface the points were taken from:
+
+- **Local planes.** The normal at a point comes from its 16 nearest neighbours. Scans made of dense lines a long way apart get more of them, until they spread out in two directions.
+- **Noise.** If the noise is not small compared to the point spacing, which is measured on the data, 48 neighbours are used, and a paraboloid fitted to them says how far the point itself is off the surface. That averages the noise out without flattening curved surfaces.
+- **Both sides.** The same is done for the points of a moving cloud. No parameters to set.
+
+Results on pieces of the same Transmission scan as above, each replaced by random points of its surface, drawn independently so that no two pieces share a point. 150,000 points per piece are about 0.5 mm apart, 20,000 about 1.4 mm. The worst of five draws:
+
+| Points per cloud | Noise added | Overlapping 70% | Overlapping 15% | Starting 10° / 20 mm away |
+|---|---|---|---|---|
+| 150,000 | – | 0.0012°, 0.009 mm | 0.0092°, 0.074 mm | 0.0013°, 0.010 mm |
+| 150,000 | 0.1 mm | 0.0026°, 0.029 mm | 0.0122°, 0.145 mm | 0.0047°, 0.045 mm |
+| 150,000 | 0.3 mm | 0.0107°, 0.097 mm | 0.0424°, 0.398 mm | 0.0073°, 0.088 mm |
+| 20,000 | – | 0.0034°, 0.025 mm | 0.0154°, 0.099 mm | 0.0038°, 0.026 mm |
+
+[Global alignment](#global-alignment), 150,000 points per cloud, the worst piece:
+
+| Pieces | Error after alignment |
+|---|---|
+| 12 clouds | 0.0032°, 0.026 mm |
+| 12 clouds, 0.1 mm noise added | 0.0146°, 0.082 mm |
+| 6 clouds and 6 meshes | 0.0019°, 0.015 mm |
+| 36 clouds | 0.0115°, 0.036 mm |
+
+What to keep in mind:
+
+- A cloud does not tell which side of its surface is outside. If you have a mesh, pass it as one: only then are the two faces of a thin wall told apart.
+- Some scanners write 0, 0, 0 instead of NaN for missing points. Those are valid coordinates to the library; remove them beforehand.
+- Noise and gaps between the points matter most where scans overlap little, as the table shows. More overlap helps more than more points.
+- `sa_distances` measures to the closest point of a cloud, not to the estimated surface.
+
 ## Global alignment
 
 Aligning scans one after another lets errors pile up: each scan is placed on a neighbour that is itself slightly off, and the chain drifts. `sa_global_align` treats all scans together. Each round:
 
 1. **Which pairs really overlap.** Bounding boxes give candidates; a coarse voxel grid that also records which way the surface faces then estimates how much of the surfaces actually overlap. Boxes that intersect while the surfaces do not touch are dropped before any ICP runs, and each scan keeps its 10 best neighbours.
-2. **Pairwise ICP, in parallel.** Robust point-to-plane ICP on every pair, one thread per pair, large overlaps first. A watchdog stops pairs that take far longer than the rest (surfaces that barely touch keep widening their search and never settle).
+2. **Pairwise ICP, in parallel.** Robust point-to-plane ICP on every pair, one thread per pair, large overlaps first. Between a mesh and a point cloud, the mesh is the reference. A watchdog stops pairs that take far longer than the rest (surfaces that barely touch keep widening their search and never settle).
 3. **Pose graph.** Every usable pair says where one scan should sit relative to the other; a few virtual points in each overlap must coincide, and all free poses are solved together by Gauss-Newton least squares. The error is shared across all overlaps instead of accumulating along a chain.
 4. **Reject wrong matches.** A pair that moved its scan far more than the others, or whose residual after the joint solve stays far above the median, is a wrong match. They are removed worst first and the graph is solved again, so a single bad pair cannot drag good constraints out with it.
 
@@ -91,10 +126,10 @@ Every piece of every case ends within 0.05° and 0.1 mm of its true pose. Times 
 
 ```bash
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
-cmake --build build -j
+cmake --build build --config Release -j
 ```
 
-This builds the static library `scanicp_core` (CMake target `ScanICP::core`), the test tools `scanicp_test` and `scanicp_global_check`, and the example `scanicp_align`. To use it from another CMake project:
+This builds the static library `scanicp_core` (CMake target `ScanICP::core`), the [tests](#tests), and the example `scanicp_align`. Turn the last two off with `-DSCANICP_BUILD_TESTS=OFF` and `-DSCANICP_BUILD_EXAMPLES=OFF`. To use it from another CMake project:
 
 ```cmake
 add_subdirectory(ScanICP-Core)
@@ -102,7 +137,7 @@ target_link_libraries(your_target PRIVATE ScanICP::core)
 # #include "scanalign.h"
 ```
 
-It is used on macOS (arm64) and Windows (arm64 and x64). It only needs a C++17 compiler and threads.
+It only needs a C++17 compiler and threads. It is used on macOS (arm64) and, compiled with Clang, on Windows (arm64 and x64); it also builds with GCC. The code sticks to standard C++, so Visual Studio should be fine as well, but that has not been tried yet: please open an issue if it is not.
 
 ## Example
 
@@ -139,6 +174,14 @@ Notes:
 ## Tests
 
 ```bash
+ctest --test-dir build -C Release --output-on-failure
+```
+
+Needs no files and takes less than a minute: the test program generates a body with known shape, scans it from several sides as meshes and as point clouds (sparse, noisy, in lines, with invalid points), aligns the scans and compares the result with the truth. It covers every function of the library. Run it before and after a change: `build/scanicp_self_test` prints the errors themselves, so you can see whether accuracy got better or worse; add a group name such as `pairs` or `global` to run only that part.
+
+Two more tools work on your own files:
+
+```bash
 build/scanicp_test mesh.stl
 ```
 
@@ -163,6 +206,8 @@ Runs `sa_global_align` on a folder of pieces with known ground truth and reports
 9. C. Ericson. *Real-Time Collision Detection*. Morgan Kaufmann, 2004, §5.1.5.
 10. R. Osada, T. Funkhouser, B. Chazelle, D. Dobkin. Shape distributions. *ACM TOG* 21(4), 2002.
 11. M. A. Fischler, R. C. Bolles. Random sample consensus. *Communications of the ACM* 24(6), 1981.
+12. H. Hoppe, T. DeRose, T. Duchamp, J. McDonald, W. Stuetzle. Surface reconstruction from unorganized points. *SIGGRAPH* 1992.
+13. F. Cazals, M. Pouget. Estimating differential quantities using polynomial fitting of osculating jets. *Computer Aided Geometric Design* 22(2), 2005.
 
 Every method is implemented independently from the publications above; no third-party code is included.
 
@@ -170,5 +215,5 @@ Every method is implemented independently from the publications above; no third-
 
 ScanICP Core is licensed under the [Mozilla Public License 2.0](LICENSE). You can use it in open or closed, free or commercial software. If you distribute a modified version of one of its files, that file must stay under the MPL and its source must be made available — so improvements to the library itself come back to everyone.
 
-Issues and pull requests are welcome. By contributing you agree that your contribution is licensed under the MPL 2.0.
+Issues and pull requests are welcome. If you change an algorithm, please include the errors `scanicp_self_test` prints before and after; if you fix a case it does not cover, add that case. By contributing you agree that your contribution is licensed under the MPL 2.0.
 

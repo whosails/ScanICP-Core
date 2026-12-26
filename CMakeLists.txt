@@ -8,7 +8,7 @@ cmake_minimum_required(VERSION 3.20)
 project(ScanICPCore VERSION 1.0.0 LANGUAGES CXX)
 
 # Only the C++17 standard library is used; there is no third-party code.
-option(SCANICP_BUILD_TESTS "Build the scanicp_test command-line tool" ON)
+option(SCANICP_BUILD_TESTS "Build the tests and the command-line test tools" ON)
 option(SCANICP_BUILD_EXAMPLES "Build the scanicp_align example" ON)
 
 add_library(scanicp_core STATIC src/scanalign.cpp src/coarse.cpp src/global.cpp)
@@ -19,6 +19,15 @@ find_package(Threads REQUIRED)
 target_link_libraries(scanicp_core PRIVATE Threads::Threads)
 
 if(SCANICP_BUILD_TESTS)
+    # Generated shapes only, no files needed: ctest --test-dir build -C Release
+    enable_testing()
+    add_executable(scanicp_self_test test/self_test.cpp)
+    target_link_libraries(scanicp_self_test PRIVATE scanicp_core)
+    target_compile_features(scanicp_self_test PRIVATE cxx_std_17)
+    foreach(group pairs clouds coarse global invalid measurements)
+        add_test(NAME ${group} COMMAND scanicp_self_test ${group})
+    endforeach()
+    # Tools that work on your own files.
     add_executable(scanicp_test test/scanalign_test.cpp)
     target_link_libraries(scanicp_test PRIVATE scanicp_core)
     target_compile_features(scanicp_test PRIVATE cxx_std_17)
