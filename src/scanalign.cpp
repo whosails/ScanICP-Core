@@ -806,7 +806,8 @@ SAStatus icpRobustRun(const std::vector<double> &source, const std::vector<doubl
         // Far from the goal, most points soon lie on some part of the surface and show small residuals, while only a few
         // still show which way to go. An estimate that followed at once would discard those few as outliers, and the
         // alignment would stop halfway. So it shrinks by at most 30% per iteration, slightly more than the gate does.
-        const bool sigmaSettled = sigma >= 0.7 * previousSigma;
+        // A fixed number of iterations may be too small for that; there it follows at once.
+        const bool sigmaSettled = byIterations || sigma >= 0.7 * previousSigma;
         if (!sigmaSettled) sigma = 0.7 * previousSigma;
         previousSigma = sigma;
         traceSigma = sigma;
