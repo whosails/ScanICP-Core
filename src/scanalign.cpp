@@ -701,7 +701,8 @@ SAStatus icpRobustRun(const std::vector<double> &source, const std::vector<doubl
     // Pair distance gate: only points this close to the reference surface take part; tightened each iteration toward a
     // few times the noise level.
     double gate = in->initial_gate > 0 ? in->initial_gate : radius * gateFraction;
-    std::vector<std::array<double, 16>> history; // poses of the last few iterations, to detect "jittering in place"
+    std::vector<std::array<double, 16>> history; // poses of the previous iterations, to detect "jittering in place"
+    double wander = std::numeric_limits<double>::infinity(); // how far the farthest point is from where it was 8 iterations ago
     const double gateFloor = radius * 1e-7;
     const double startGate = gate;
 
@@ -856,15 +857,16 @@ SAStatus icpRobustRun(const std::vector<double> &source, const std::vector<doubl
         //    give up if after 24 iterations it is still above 1/4 of its starting value. Passes starting from a small gate
         //    skip this check (their starting value is already close to a few times the noise).
         // (2) Any pass gives up if not converged after 60 iterations (passes that converge on Lucy take at most 34).
-        if (in->min_point_count > 0) {
-            if (startGate >= 0.05 * radius && iteration >= 24 && gate > 0.25 * startGate) return SA_FAILED;
-            if (iteration >= 60) return SA_FAILED;
-        }
+        //    The exception is a pair that started almost aligned and only wanders about within the noise, as noisy point
+        //    clouds do: it fits, and dropping it would lose a good constraint.
+        const bool outOfPatience = in->min_point_count > 0 && iteration >= 60;
+        if (in->min_point_count > 0 && startGate >= 0.05 * radius && iteration >= 24 && gate > 0.25 * startGate) return SA_FAILED;
+        if (outOfPatience && !(in->initial_gate > 0 && wander < 0.5 * sigma)) return SA_FAILED;
         finalRMS = std::sqrt(sumSquares / used);
         finalCount = used;
         if (iteration_callback) iteration_callback(context, iteration, finalRMS);
         callback.update(std::min(99.0f, 100.0f * (iteration + 1) / std::min<unsigned>(maxIterations, 40)));
-        if (iteration >= maxIterations) break;
+        if (iteration >= maxIterations || outOfPatience) break;
 
         // Unconstrained directions (e.g. a whole plane can slide freely) get a little damping to keep them in place.
         // The three rotation terms have units of length^2, translation 1; damping is scaled to each one's magnitude.
@@ -910,25 +912,31 @@ SAStatus icpRobustRun(const std::vector<double> &source, const std::vector<doubl
             // Recomputing RMS at the final position is pointless (the change is far below display precision); just finish.
             break;
         }
-        // When pairs hop between adjacent triangles, no step is small, yet the pose only jitters in place. Compared with 8
-        // iterations ago,
-        // stop if the farthest point moved less than 2% of the noise level.
+        // Where points hop between neighbouring triangles or neighbouring points, no step gets small, yet the pose only
+        // jitters in place. Stop if the farthest point is less than 2% of the noise level from where it was 8 iterations
+        // ago, or if the pose is back at an earlier one: from there on the same iterations would repeat forever.
         std::array<double, 16> now;
         std::memcpy(now.data(), transform, sizeof(transform));
-        history.push_back(now);
-        if (!byIterations && settled && history.size() > 8) {
-            const std::array<double, 16> &old = history[history.size() - 9];
-            double rotation = 0, shift = 0;
-            for (int k = 0; k < 12; ++k) if (k % 4 != 3) rotation += (now[k] - old[k]) * (now[k] - old[k]);
-            // displacement of the object centre + farthest-point displacement from rotation
-            const double c[3] = {centre.x, centre.y, centre.z};
-            for (int r = 0; r < 3; ++r) {
-                double d = now[12 + r] - old[12 + r];
-                for (int k = 0; k < 3; ++k) d += (now[k * 4 + r] - old[k * 4 + r]) * c[k];
-                shift += d * d;
+        if (!byIterations && settled) {
+            bool inPlace = false;
+            for (size_t back = 1; back <= history.size() && !inPlace; ++back) {
+                const std::array<double, 16> &old = history[history.size() - back];
+                double rotation = 0, shift = 0;
+                for (int k = 0; k < 12; ++k) if (k % 4 != 3) rotation += (now[k] - old[k]) * (now[k] - old[k]);
+                // displacement of the object centre + farthest-point displacement from rotation
+                const double c[3] = {centre.x, centre.y, centre.z};
+                for (int r = 0; r < 3; ++r) {
+                    double d = now[12 + r] - old[12 + r];
+                    for (int k = 0; k < 3; ++k) d += (now[k * 4 + r] - old[k * 4 + r]) * c[k];
+                    shift += d * d;
+                }
+                const double distance = std::sqrt(shift) + radius * std::sqrt(rotation);
+                if (back == 8) wander = distance;
+                inPlace = distance < (back == 8 ? 0.02 : 1e-5) * sigma;
             }
-            if (std::sqrt(shift) + radius * std::sqrt(rotation) < 0.02 * sigma) break;
+            if (inPlace) break;
         }
+        history.push_back(now);
     }
 
     double difference = 0;

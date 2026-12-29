@@ -297,6 +297,20 @@ void testClouds() {
     const Scan linesA = lineScan(kFront, 60, 0.15, 2, 15), linesB = lineScan(kSide, 60, 0.15, 2, 16);
     check("line scans (0.15 mm along, 2 mm across)", worstError(linesB, align(linesB, linesA, kNear).pose), 0.1);
 
+    // In the later rounds of a global alignment, pairs start almost aligned and get 60 iterations. With noise and little
+    // overlap the pose may never come to rest: it goes round in circles or wanders about within the noise. Such pairs
+    // are aligned and must not be given up.
+    int givenUp = 0;
+    for (unsigned k = 0; k < 8; ++k) {
+        const Scan reference = cloudScan(kFront, 55, 40000, 71 + 10 * k, 0.1), moving = cloudScan(kFarSide, 55, 40000, 73 + 10 * k, 0.1);
+        SAICPParams later = sa_icp_default_params();
+        later.sampling_limit = 20000;
+        later.min_point_count = 1000;
+        later.initial_gate = 1.6;
+        givenUp += align(moving, reference, motion({1, 2, -1}, 0.02, {0.03, -0.02, 0.01}), later).status != SA_OK;
+    }
+    check("noisy clouds that never come to rest are given up (of 8)", givenUp, 0, "");
+
     // Clouds in meters with a common frame in millimeters, several references at once.
     const M4 toMeters = scaling(0.001), toMillimeters = scaling(1000);
     const Scan a = cloudScan(kFront, 60, 60000, 17).moved(toMeters), b = cloudScan({-1, 0.2, 0.3}, 60, 60000, 18).moved(toMeters),

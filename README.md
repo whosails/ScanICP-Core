@@ -32,7 +32,7 @@ Each iteration:
    - Only pairs within a distance gate are used; the gate tightens each iteration towards about 7σ.
 3. **Robust weights with an automatic noise estimate.** σ is the lower quartile of the absolute normal residuals divided by 0.3186 (the 90th percentile divided by 1.645 for noise-free CAD data). Pairs are weighted with Tukey's biweight; residuals beyond 4.685σ get zero weight. Deformation, missing regions and clutter drop out by themselves — there is no overlap ratio to guess. From one iteration to the next σ shrinks by at most 30% (unless you fix the number of iterations): far from the goal most samples soon lie on some part of the surface, and only a few still show which way to go. If σ followed at once, those few would count as outliers and the alignment would stop halfway.
 4. **Point-to-plane step.** Points move towards the reference's tangent planes instead of the closest points, so flat regions can slide; the small-angle linearisation gives a 6×6 system, solved by Cholesky and turned into an exact rotation with Rodrigues' formula. Directions the surface cannot constrain get light damping so they stay put.
-5. **Convergence.** Stops when the farthest point moves less than 0.002σ in two consecutive iterations once the gate and σ have settled, or when the pose has moved less than 0.02σ compared with eight iterations earlier (jitter between neighbouring triangles).
+5. **Convergence.** Stops when the farthest point moves less than 0.002σ in two consecutive iterations once the gate and σ have settled, or when the pose only jitters in place: it has moved less than 0.02σ compared with eight iterations earlier, or it is back at an earlier pose, from which the same iterations would repeat forever (points keep hopping between neighbouring triangles or neighbours).
 6. **Several starting gates.** The whole run is repeated from four initial gates (8%, 2.5%, 0.8% and 0.25% of the object radius); the result with the most samples within 3σ of the reference wins. Large gates get pulled by non-overlapping parts, small gates can miss the true overlap — trying all of them removes the guesswork.
 
 ### Measured results
@@ -84,10 +84,10 @@ Results on pieces of the same Transmission scan as above, each replaced by rando
 
 | Pieces | Error after alignment |
 |---|---|
-| 12 clouds | 0.0071°, 0.053 mm |
-| 12 clouds, 0.1 mm noise added | 0.037°, 0.27 mm |
+| 12 clouds | 0.0070°, 0.053 mm |
+| 12 clouds, 0.1 mm noise added | 0.036°, 0.26 mm |
 | 6 clouds and 6 meshes | 0.0034°, 0.025 mm |
-| 36 clouds | 0.0115°, 0.045 mm |
+| 36 clouds | 0.0117°, 0.047 mm |
 
 What to keep in mind:
 

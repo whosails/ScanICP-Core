@@ -53,6 +53,7 @@ typedef struct {
     /// iterations; it is also abandoned when the gate has to widen beyond 0.1 x radius, when the gate is still above
     /// 1/4 of its starting value after 24 iterations from a large starting gate, or when it has not converged after 60
     /// iterations. The caller discards these results anyway, so there is no point waiting for them to drift slowly.
+    /// With initial_gate, a pass that after 60 iterations only wanders about within the noise is kept: it is aligned.
     /// 0 disables all of these checks.
     uint32_t min_point_count;
 } SAICPParams;
