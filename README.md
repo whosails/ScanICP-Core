@@ -30,9 +30,9 @@ Each iteration:
    - If the offset to the closest point is not along the face normal, the closest point lies on the reference's boundary: the sample is outside the reference and is dropped.
    - Pairs whose normals differ by more than 60° are dropped, so the two sides of a thin panel, or a skin and the structure behind it, never pair up.
    - Only pairs within a distance gate are used; the gate tightens each iteration towards about 7σ.
-3. **Robust weights with an automatic noise estimate.** σ is the lower quartile of the absolute normal residuals divided by 0.3186 (the 90th percentile divided by 1.645 for noise-free CAD data). Pairs are weighted with Tukey's biweight; residuals beyond 4.685σ get zero weight. Deformation, missing regions and clutter drop out by themselves — there is no overlap ratio to guess.
+3. **Robust weights with an automatic noise estimate.** σ is the lower quartile of the absolute normal residuals divided by 0.3186 (the 90th percentile divided by 1.645 for noise-free CAD data). Pairs are weighted with Tukey's biweight; residuals beyond 4.685σ get zero weight. Deformation, missing regions and clutter drop out by themselves — there is no overlap ratio to guess. From one iteration to the next σ shrinks by at most 30% (unless you fix the number of iterations): far from the goal most samples soon lie on some part of the surface, and only a few still show which way to go. If σ followed at once, those few would count as outliers and the alignment would stop halfway.
 4. **Point-to-plane step.** Points move towards the reference's tangent planes instead of the closest points, so flat regions can slide; the small-angle linearisation gives a 6×6 system, solved by Cholesky and turned into an exact rotation with Rodrigues' formula. Directions the surface cannot constrain get light damping so they stay put.
-5. **Convergence.** Stops when the farthest point moves less than 0.002σ in two consecutive iterations once the gate has settled, or when the pose has moved less than 0.02σ compared with eight iterations earlier (jitter between neighbouring triangles).
+5. **Convergence.** Stops when the farthest point moves less than 0.002σ in two consecutive iterations once the gate and σ have settled, or when the pose has moved less than 0.02σ compared with eight iterations earlier (jitter between neighbouring triangles).
 6. **Several starting gates.** The whole run is repeated from four initial gates (8%, 2.5%, 0.8% and 0.25% of the object radius); the result with the most samples within 3σ of the reference wins. Large gates get pulled by non-overlapping parts, small gates can miss the true overlap — trying all of them removes the guesswork.
 
 ### Measured results
@@ -49,19 +49,19 @@ Two independent scans of the same car (a 2 M-vertex partial scan against a 16 M-
 | Iterations | 90–230 | 8–37 |
 | Time | 0.6–2.9 s | 0.1–0.6 s |
 
-The spread rows show whether the method actually converges: classic ICP stops in a different place every time.
+The spread rows show whether the method actually converges: classic ICP stops in a different place every time. (Measured before σ was limited to shrinking by 30% per iteration. That takes about a tenth more iterations; on other real car scans with a clear overlap the final poses stayed the same.)
 
-On synthetic cases with known ground truth, cut from the [Artec 3D Transmission scan](https://www.artec3d.com/3d-models/transmission-point) (9.1 M triangles, "Transmission by Artec 3D", CC BY; Gaussian noise σ = 0.03 mm added):
+On synthetic cases with known ground truth, cut from the [Artec 3D Transmission scan](https://www.artec3d.com/3d-models/transmission-point) (9.1 M triangles, "Transmission by Artec 3D", CC BY; Gaussian noise σ = 0.03 mm added). The result depends a little on which points are sampled, so each case was run with several random choices; these are the largest errors:
 
 | Case | Error after alignment |
 |---|---|
-| ICP, two pieces overlapping 70% | 0.0001°, 0.002 mm |
-| ICP, two pieces overlapping 15% | 0.0028°, 0.014 mm |
-| ICP, starting 10° / 20 mm away | 0.0006°, 0.003 mm |
-| Coarse alignment from a random orientation, then ICP | 0.0011°, 0.008 mm |
-| Coarse + ICP, each of 12 pieces against the full model | at most 0.0013°, 0.007 mm |
+| ICP, two pieces overlapping 70% | 0.0007°, 0.005 mm |
+| ICP, two pieces overlapping 15% | 0.0034°, 0.026 mm |
+| ICP, starting 10° / 20 mm away | 0.0012°, 0.007 mm |
+| Coarse alignment from a random orientation, then ICP | 0.0007°, 0.005 mm |
+| Coarse + ICP, each of 12 pieces against the full model | 0.0007°, 0.005 mm |
 
-How far off the start may be depends on the shape. On the pieces above, all 12 runs from 10° / 20 mm away ended in the right place, each with a different random choice of sample points. On the smooth, rounded body that the [tests](#tests) generate, all 72 runs from up to 7° / 8 mm away did, and 22 of 24 from 9° / 11 mm; the other two stopped short, 8 and 15 mm off. If the start may be further off than that, use `sa_coarse_align` first.
+How far off the start may be depends on the shape. On the pieces above, all 24 runs from 10° / 20 mm away ended in the right place, each with a different random choice of sample points. On the smooth, rounded body that the [tests](#tests) generate, all 120 runs from up to 9° / 11 mm away did, each in a different direction as well, 70 of 72 from 14° / 18 mm, and 40 of 48 from 20° / 25 mm. A run that fails does not end nearby but millimeters or centimeters off, here 4 to 85 mm. If the start may be that far off, use `sa_coarse_align` first.
 
 ### Point clouds
 
@@ -80,14 +80,14 @@ Results on pieces of the same Transmission scan as above, each replaced by rando
 | 150,000 | 0.3 mm | 0.0107°, 0.097 mm | 0.0424°, 0.398 mm | 0.0073°, 0.088 mm |
 | 20,000 | – | 0.0034°, 0.025 mm | 0.0154°, 0.099 mm | 0.0038°, 0.026 mm |
 
-[Global alignment](#global-alignment), 150,000 points per cloud, the worst piece:
+[Global alignment](#global-alignment), 150,000 points per cloud. The points were drawn 3 to 6 times; this is the worst piece of all runs:
 
 | Pieces | Error after alignment |
 |---|---|
-| 12 clouds | 0.0032°, 0.026 mm |
-| 12 clouds, 0.1 mm noise added | 0.0146°, 0.082 mm |
-| 6 clouds and 6 meshes | 0.0019°, 0.015 mm |
-| 36 clouds | 0.0115°, 0.036 mm |
+| 12 clouds | 0.0071°, 0.053 mm |
+| 12 clouds, 0.1 mm noise added | 0.037°, 0.27 mm |
+| 6 clouds and 6 meshes | 0.0034°, 0.025 mm |
+| 36 clouds | 0.0115°, 0.045 mm |
 
 What to keep in mind:
 
@@ -115,14 +115,14 @@ Synthetic cases with known ground truth: each model is cut into overlapping piec
 
 | Model | Pieces | Triangles | Worst error | Time |
 |---|---|---|---|---|
-| Transmission | 12 | 6.1 M | 0.0034°, 0.022 mm | 4.7 s |
-| Transmission | 36 | 8.3 M | 0.0047°, 0.029 mm | 9.1 s |
-| Transmission | 70 | 8.9 M | 0.048°, 0.060 mm | 20.5 s |
+| Transmission | 12 | 6.1 M | 0.0028°, 0.019 mm | 4.7 s |
+| Transmission | 36 | 8.3 M | 0.0049°, 0.030 mm | 9.1 s |
+| Transmission | 70 | 8.9 M | 0.037°, 0.049 mm | 20.5 s |
 | Lucy | 12 | 29.2 M | 0.0006°, 0.010 mm | 11.9 s |
 | Lucy | 36 | 51.0 M | 0.0012°, 0.022 mm | 17.2 s |
-| Lucy | 72 | 70.9 M | 0.0017°, 0.021 mm | 29.6 s |
+| Lucy | 72 | 70.9 M | 0.0021°, 0.023 mm | 29.6 s |
 
-Every piece of every case ends within 0.05° and 0.1 mm of its true pose. Times are on an Apple M4 Max (16 cores) that was also running other work. The worst Transmission-70 piece is a sliver of 3,849 triangles. Models: "Transmission by Artec 3D" ([CC BY](https://www.artec3d.com/3d-models/transmission-point)); Lucy from the [Stanford 3D Scanning Repository](https://graphics.stanford.edu/data/3Dscanrep/), Stanford Computer Graphics Laboratory.
+Every piece of every case ends within 0.05° and 0.1 mm of its true pose. Times are on an Apple M4 Max (16 cores) that was also running other work, taken before σ was limited to shrinking by 30% per iteration; that adds 5 to 15%. The worst Transmission-70 piece is a sliver of 3,849 triangles. Models: "Transmission by Artec 3D" ([CC BY](https://www.artec3d.com/3d-models/transmission-point)); Lucy from the [Stanford 3D Scanning Repository](https://graphics.stanford.edu/data/3Dscanrep/), Stanford Computer Graphics Laboratory.
 
 ## Building
 
@@ -179,7 +179,7 @@ Notes:
 ctest --test-dir build -C Release --output-on-failure
 ```
 
-Needs no files and takes less than a minute: the test program generates a body with known shape, scans it from several sides as meshes and as point clouds (sparse, noisy, in lines, with invalid points), aligns the scans and compares the result with the truth. It covers every function of the library. Run it before and after a change: `build/scanicp_self_test` prints the errors themselves, so you can see whether accuracy got better or worse; add a group name such as `pairs` or `global` to run only that part. GitHub runs the same tests for every push and pull request, and the log of the "Test" step lists the errors measured on each platform.
+Needs no files and takes about a minute: the test program generates a body with known shape, scans it from several sides as meshes and as point clouds (sparse, noisy, in lines, with invalid points), aligns the scans and compares the result with the truth. It covers every function of the library. Run it before and after a change: `build/scanicp_self_test` prints the errors themselves, so you can see whether accuracy got better or worse; add a group name such as `pairs` or `global` to run only that part. GitHub runs the same tests for every push and pull request, and the log of the "Test" step lists the errors measured on each platform.
 
 Two more tools work on your own files:
 
@@ -210,6 +210,7 @@ Runs `sa_global_align` on a folder of pieces with known ground truth and reports
 11. M. A. Fischler, R. C. Bolles. Random sample consensus. *Communications of the ACM* 24(6), 1981.
 12. H. Hoppe, T. DeRose, T. Duchamp, J. McDonald, W. Stuetzle. Surface reconstruction from unorganized points. *SIGGRAPH* 1992.
 13. F. Cazals, M. Pouget. Estimating differential quantities using polynomial fitting of osculating jets. *Computer Aided Geometric Design* 22(2), 2005.
+14. A. Blake, A. Zisserman. *Visual Reconstruction*. MIT Press, 1987 (graduated non-convexity).
 
 Every method is implemented independently from the publications above; no third-party code is included.
 
