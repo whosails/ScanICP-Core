@@ -659,8 +659,8 @@ inline bool sameFacing(V3 moving, Sampled sampled, V3 reference, bool referenceO
 ///
 /// Each iteration: closest points -> drop pairs beyond the reference surface boundary (large angle between the
 /// closest-point direction and the face normal) -> trim by overlap ratio ->
-/// estimate the noise level from the median residual and weight each pair with Tukey's biweight (large residuals are
-/// automatically down-weighted to 0) ->
+/// estimate the noise level from the small residuals, lowering it only gradually, and weight each pair with Tukey's
+/// biweight (large residuals are automatically down-weighted to 0) ->
 /// solve the linearized point-to-plane least squares (Chen & Medioni 1992; small-angle linearization per Low 2004)
 /// for one rigid-transform step.
 /// Stops when the step becomes negligible. Pairs without a reference normal (points of a cloud that do not lie on a
@@ -697,6 +697,7 @@ SAStatus icpRobustRun(const std::vector<double> &source, const std::vector<doubl
     double finalRMS = 0;
     size_t finalCount = 0;
     unsigned smallSteps = 0;
+    double previousSigma = 0;
     // Pair distance gate: only points this close to the reference surface take part; tightened each iteration toward a
     // few times the noise level.
     double gate = in->initial_gate > 0 ? in->initial_gate : radius * gateFraction;
@@ -802,6 +803,12 @@ SAStatus icpRobustRun(const std::vector<double> &source, const std::vector<doubl
             std::nth_element(sorted.begin(), sorted.begin() + k, sorted.end());
             sigma = std::max(sorted[k] / 1.645, radius * 1e-9);
         }
+        // Far from the goal, most points soon lie on some part of the surface and show small residuals, while only a few
+        // still show which way to go. An estimate that followed at once would discard those few as outliers, and the
+        // alignment would stop halfway. So it shrinks by at most 30% per iteration, slightly more than the gate does.
+        const bool sigmaSettled = sigma >= 0.7 * previousSigma;
+        if (!sigmaSettled) sigma = 0.7 * previousSigma;
+        previousSigma = sigma;
         traceSigma = sigma;
         const double cutoff = 4.685 * sigma; // common Tukey biweight constant (95% efficiency under normal noise)
 
@@ -895,10 +902,10 @@ SAStatus icpRobustRun(const std::vector<double> &source, const std::vector<doubl
         // The gate tightens with the noise level (at most 25% per iteration, never widening): 7 sigma is slightly wider than
         // Tukey's cutoff (4.685 sigma).
         const double nextGate = std::max(gateFloor, std::min(gate, std::max(0.75 * gate, 7.0 * sigma)));
-        const bool gateSettled = nextGate > 0.98 * gate;
+        const bool settled = sigmaSettled && nextGate > 0.98 * gate;
         gate = nextGate;
         if (finalSigma) *finalSigma = sigma;
-        if (!byIterations && smallSteps >= 2 && gateSettled) {
+        if (!byIterations && smallSteps >= 2 && settled) {
             // Recomputing RMS at the final position is pointless (the change is far below display precision); just finish.
             break;
         }
@@ -908,7 +915,7 @@ SAStatus icpRobustRun(const std::vector<double> &source, const std::vector<doubl
         std::array<double, 16> now;
         std::memcpy(now.data(), transform, sizeof(transform));
         history.push_back(now);
-        if (!byIterations && gateSettled && history.size() > 8) {
+        if (!byIterations && settled && history.size() > 8) {
             const std::array<double, 16> &old = history[history.size() - 9];
             double rotation = 0, shift = 0;
             for (int k = 0; k < 12; ++k) if (k % 4 != 3) rotation += (now[k] - old[k]) * (now[k] - old[k]);

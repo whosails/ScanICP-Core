@@ -261,11 +261,16 @@ void testPairs() {
     check("mesh onto cloud", worstError(meshB, align(meshB, cloudA, kNear).pose), 0.02);
     check("cloud onto cloud", worstError(cloudB, align(cloudB, cloudA, kNear).pose), 0.02);
 
-    // The points of the scan start up to 16 mm off. From 25 mm, one mesh alignment in six stops short on this smooth body,
-    // depending on which points are sampled.
-    const M4 far = motion({-1, 1, 2}, 6, {5.2, 3.9, -3.25});
-    check("far start, mesh onto mesh", worstError(meshB, align(meshB, meshA, far).pose), 0.02);
-    check("far start, cloud onto cloud", worstError(cloudB, align(cloudB, cloudA, far).pose), 0.02);
+    // From far away the alignment must not stop halfway. On this smooth body that is easy to get wrong: a noise estimate
+    // that drops too fast fails from here, though not with every choice of sample points. Hence several directions.
+    double farMesh = 0, farCloud = 0;
+    for (const V3 axis : {V3{-1, 1, 2}, V3{2, 1, -1}, V3{0, 1, 0}, V3{1, -2, 1}}) {
+        const M4 far = motion(axis, 9, {8, 6, -5}); // 9 degrees and 11 mm, the farthest point about 25 mm off
+        farMesh = std::max(farMesh, worstError(meshB, align(meshB, meshA, far).pose));
+        farCloud = std::max(farCloud, worstError(cloudB, align(cloudB, cloudA, far).pose));
+    }
+    check("far starts, mesh onto mesh (worst of 4)", farMesh, 0.02);
+    check("far starts, cloud onto cloud (worst of 4)", farCloud, 0.02);
 
     const Scan meshC = meshScan(kFarSide, 50, 0.6, 5), cloudC = cloudScan(kFarSide, 50, 60000, 6);
     check("little overlap, mesh onto mesh", worstError(meshC, align(meshC, meshA, kNear).pose), 0.25);
