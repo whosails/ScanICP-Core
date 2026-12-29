@@ -115,9 +115,9 @@ Synthetic cases with known ground truth: each model is cut into overlapping piec
 
 | Model | Pieces | Triangles | Worst error | Time |
 |---|---|---|---|---|
-| Transmission | 12 | 6.1 M | 0.0028°, 0.019 mm | 4.7 s |
-| Transmission | 36 | 8.3 M | 0.0049°, 0.030 mm | 9.1 s |
-| Transmission | 70 | 8.9 M | 0.037°, 0.049 mm | 20.5 s |
+| Transmission | 12 | 6.1 M | 0.0034°, 0.022 mm | 4.7 s |
+| Transmission | 36 | 8.3 M | 0.0048°, 0.029 mm | 9.1 s |
+| Transmission | 70 | 8.9 M | 0.039°, 0.060 mm | 20.5 s |
 | Lucy | 12 | 29.2 M | 0.0006°, 0.010 mm | 11.9 s |
 | Lucy | 36 | 51.0 M | 0.0012°, 0.022 mm | 17.2 s |
 | Lucy | 72 | 70.9 M | 0.0021°, 0.023 mm | 29.6 s |
